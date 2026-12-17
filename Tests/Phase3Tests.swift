@@ -293,6 +293,24 @@ private final class FakeRuntime: DisplayManagingRuntime {
         return current
     }
 
+    var signals: [UInt32: DisplayColorModes] = [:]
+    func setColorPreference(_ preference: ColorPreference?, for display: EvaluatedDisplayKey) throws {
+        guard let identity = display.stableIdentity,
+              let index = current.configuration.deviceHistory.firstIndex(where: { $0.target == .exact(identity) }) else {
+            throw DisplayColorModeError.ambiguous
+        }
+        current.configuration.deviceHistory[index].colorPreference = preference
+    }
+    func colorModes(for display: EvaluatedDisplayKey) throws -> DisplayColorModes {
+        guard let modes = signals[display.runtimeID] else { throw DisplayColorModeError.unavailable }
+        return modes
+    }
+    func setColorMode(_ mode: DisplayColorMode, for display: EvaluatedDisplayKey) async throws {
+        let modes = try colorModes(for: display)
+        guard modes.options.contains(mode) else { throw DisplayColorModeError.stale }
+        signals[display.runtimeID] = DisplayColorModes(current: mode, available: modes.options)
+    }
+
     func performManualAction(runtimeID: UInt32, action: DisplayAction) throws -> AutomationRuntimeStatus {
         manualCalls.append((runtimeID, action))
         current.pauseReason = .manualDisplayAction
@@ -447,6 +465,52 @@ runner.run("aliases persist and referenced history cannot be forgotten") {
     } catch PresentationError.historicalDisplayReferenced {}
     _ = try model.setAlias("演示屏", for: row.id)
     try equal(runtime.status.configuration.deviceHistory.first(where: { $0.target == .exact(externalIdentity) })?.alias, "演示屏", "alias was not persisted through configuration")
+}
+
+runner.run("color controls distinguish full RGB and subsampled YCbCr and refresh when options disappear") {
+    _ = NSApplication.shared
+    let runtime = FakeRuntime(displays: [display(3, externalIdentity, builtIn: false, state: .active, name: "G27H7Pro")])
+    guard let target = PresentationText.displayRows(status: runtime.status).first?.colorModeTarget else {
+        throw Failure(description: "active screen has no color target")
+    }
+    let rgb = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 160000, bitDepth: 10, encoding: "RGBFullRange", dynamicRange: "SDR")
+    let yuv = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 160000, bitDepth: 8, encoding: "YCbCr422LimitedRange", dynamicRange: "SDR")
+    runtime.signals[3] = DisplayColorModes(current: yuv, available: [rgb, yuv])
+    let menu = DisplayColorMenu(runtime: runtime, display: target)
+    let parent = NSMenu()
+    parent.addItem(withTitle: "色彩模式", action: nil, keyEquivalent: "").submenu = menu
+    parent.update()
+    try equal(menu.items.filter { $0.state == .on }.map(\.title), ["8-bit · SDR · YCbCr 4:2:2 · 有限范围"], "wrong active output before first menu callback")
+    try expect(menu.items.contains { $0.title.contains("RGB · 全范围") }, "RGB option not identifiable")
+    let picker = NSPopUpButton(frame: .zero, pullsDown: false)
+    let choices = DisplayColorMenu(runtime: runtime, display: target, picker: picker)
+    try equal(picker.selectedItem?.representedObject as? DisplayColorMode, yuv, "picker incorrectly selected first mode")
+    runtime.signals[3] = DisplayColorModes(current: yuv, available: [yuv])
+    choices.menuNeedsUpdate(choices)
+    try expect(picker.isEnabled && !picker.itemArray.contains { ($0.representedObject as? DisplayColorMode) == rgb }, "single-mode picker retained stale RGB or cannot reopen")
+    runtime.signals.removeAll()
+    choices.menuNeedsUpdate(choices)
+    try expect(picker.isEnabled && picker.itemArray.allSatisfy { !$0.isEnabled }, "temporary signal loss blocked future queries or allowed a stale write")
+    menu.menuNeedsUpdate(menu)
+    try expect(menu.items.filter { !$0.isSeparatorItem }.allSatisfy { !$0.isEnabled }, "unavailable SPI left an actionable mode")
+    runtime.signals[3] = DisplayColorModes(current: rgb, available: [rgb, yuv])
+    choices.menuNeedsUpdate(choices)
+    try equal(picker.itemArray.compactMap { $0.representedObject as? DisplayColorMode }, [rgb, yuv], "picker lost choices when signal returned")
+    try equal(picker.selectedItem?.representedObject as? DisplayColorMode, rgb, "picker still shows the previous cable's signal")
+    menu.menuNeedsUpdate(menu)
+    func click(_ title: String) throws {
+        let index = menu.indexOfItem(withTitle: title)
+        guard index >= 0, menu.items[index].isEnabled else { throw Failure(description: "missing color action: \(title)") }
+        menu.performActionForItem(at: index)
+    }
+    try click("锁定当前色彩模式")
+    try equal(runtime.status.colorPreference(for: target), rgb.preference, "locked something other than the current mode")
+    try click("首选不可用时允许降级")
+    try expect(runtime.status.colorPreference(for: target)?.allowsFallback == true, "fallback not enabled")
+    runtime.signals[3] = nil
+    menu.menuNeedsUpdate(menu)
+    try click("锁定当前色彩模式")
+    try equal(runtime.status.colorPreference(for: target), nil, "cannot unlock when SPI becomes unavailable")
 }
 
 runner.run("settings window unifies summary, rules, and displays") {
@@ -1245,7 +1309,7 @@ runner.run("application settings reload presentation distinguishes fallback unre
     guard let globalDrift = drift.first(where: { $0.blocksProfileReloadApply }) else {
         throw Failure(description: "global application settings drift was not surfaced")
     }
-    try expect(globalDrift.explanation.contains("全局快捷键") && globalDrift.explanation.contains("显示器历史与别名"), "global drift copy omitted changed fields")
+    try expect(globalDrift.explanation.contains("全局快捷键") && globalDrift.explanation.contains("显示器历史、别名与色彩锁定"), "global drift copy omitted changed fields")
     try expect(globalDrift.explanation.contains("当前运行值保持不变") && globalDrift.explanation.contains("重启应用"), "global drift copy omitted current-state and restart guidance")
     try equal(runtime.status.configuration, liveBefore, "presentation seam applied external application settings")
 }

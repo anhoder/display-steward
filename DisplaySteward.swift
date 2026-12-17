@@ -76,7 +76,8 @@ private let displayReconfigurationBeginFlag: UInt32 = 1 << 0
 private let displayReconfigurationCallback: DisplayReconfigurationCallback = { _, flags, userInfo in
     guard flags & displayReconfigurationBeginFlag == 0,
           let userInfo else { return }
-    Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue().handleDisplayReconfiguration()
+    let delegate = Unmanaged<AppDelegate>.fromOpaque(userInfo).takeUnretainedValue()
+    DispatchQueue.main.async { [weak delegate] in delegate?.handleDisplayReconfiguration() }
 }
 
 private enum DisplayStewardError: LocalizedError {
@@ -118,6 +119,15 @@ final class DisplayController: DisplayManagingRuntime {
     func stop() { coordinator.stop() }
     func handleDisplayEvent() { coordinator.handleDisplayEvent() }
     func handleWake() { coordinator.handleWake() }
+    func setColorPreference(_ preference: ColorPreference?, for display: EvaluatedDisplayKey) throws {
+        try coordinator.setColorPreference(preference, for: display)
+    }
+    func colorModes(for display: EvaluatedDisplayKey) throws -> DisplayColorModes {
+        try coordinator.colorModes(for: display)
+    }
+    @MainActor func setColorMode(_ mode: DisplayColorMode, for display: EvaluatedDisplayKey) async throws {
+        try await coordinator.setColorMode(mode, for: display)
+    }
     func previewConfigurationReadOnly(
         _ configuration: AppConfiguration,
         observation: ObservedDisplaySnapshot?
@@ -274,6 +284,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var observer: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var colorRefresh: DispatchWorkItem?
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
     private var activeHotKey: KeyShortcut?
@@ -321,7 +332,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             queue: .main
         ) { [weak self] _ in
             writeLog("[AUTO] screen parameters changed")
-            self?.controller.handleDisplayEvent()
+            self?.handleDisplayReconfiguration()
         }
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -330,6 +341,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         ) { [weak self] _ in
             writeLog("[AUTO] system wake received")
             self?.controller.handleWake()
+            self?.scheduleColorRefresh()
         }
         if let bridge = displayReconfigurationBridge {
             let reconfigurationStatus = bridge.register(
@@ -343,6 +355,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             writeLog("[AUTO] display reconfiguration callback unavailable; relying on screen notifications and the safety guard")
         }
         controller.start()
+        scheduleColorRefresh()
         severeNotifications.present(status: controller.status)
         writeLog("[AUTO] application started; automatic=\(controller.configuration.automatic.isEnabled)")
     }
@@ -356,6 +369,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        colorRefresh?.cancel()
         controller?.stop()
         if let bridge = displayReconfigurationBridge {
             _ = bridge.remove(
@@ -371,16 +385,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     fileprivate func handleDisplayReconfiguration() {
         writeLog("[AUTO] display reconfiguration callback")
         controller.handleDisplayEvent()
+        scheduleColorRefresh()
     }
 
-    private func setAutomatic(_ enabled: Bool) {
-        var configuration = controller.configuration
-        configuration.automatic.isEnabled = enabled
-        do {
-            _ = try controller.updateConfiguration(configuration, applyImmediately: true)
-        } catch {
-            showError(error)
+    // CoreGraphics may publish the new IDs before the new link's mode list is ready.
+    private func scheduleColorRefresh() {
+        colorRefresh?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            CoreGraphicsDisplayAdapter.refreshColorDisplays()
+            self.settingsWindowController.displaysController.refreshFromRuntime()
+            self.updateMenu()
         }
+        colorRefresh = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
     }
 
     private func registerGlobalHotKey() {
@@ -628,14 +646,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
             recoveryExplanation.isEnabled = false
             menu.addItem(recoveryExplanation)
         }
-        let automaticItem = NSMenuItem(title: "启用自动化", action: #selector(toggleAutomatic), keyEquivalent: "")
+        let automaticItem = NSMenuItem(title: presentation.automationAction.rawValue, action: #selector(toggleAutomatic(_:)), keyEquivalent: "")
         automaticItem.target = self
-        automaticItem.state = presentation.automaticEnabled ? .on : .off
+        automaticItem.representedObject = presentation.automationAction
         menu.addItem(automaticItem)
-        let pauseItem = NSMenuItem(title: presentation.pauseTitle, action: #selector(togglePause), keyEquivalent: "")
-        pauseItem.target = self
-        pauseItem.isEnabled = presentation.pauseEnabled
-        menu.addItem(pauseItem)
         let evaluationItem = NSMenuItem(title: "最近评估：\(presentation.lastEvaluationSummary)", action: nil, keyEquivalent: "")
         evaluationItem.isEnabled = false
         menu.addItem(evaluationItem)
@@ -658,6 +672,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                     let systemName = NSMenuItem(title: "系统名称：\(secondaryName)", action: nil, keyEquivalent: "")
                     systemName.isEnabled = false
                     submenu.addItem(systemName)
+                }
+                if let display = row.colorModeTarget {
+                    let colorItem = NSMenuItem(title: "色彩模式", action: nil, keyEquivalent: "")
+                    colorItem.submenu = DisplayColorMenu(runtime: controller, display: display)
+                    submenu.addItem(colorItem)
                 }
                 if row.runtimeID != nil, let expectedTarget = row.target, let action = row.manualAction {
                     submenu.addItem(.separator())
@@ -740,11 +759,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         alert.informativeText = PresentationText.profileActivationResult(result)
         alert.runModal()
     }
-    @objc private func toggleAutomatic() {
-        guard settingsWindowController.prepareForExternalProfileActivation() else { return }
-        setAutomatic(!controller.configuration.automatic.isEnabled)
+    @objc private func toggleAutomatic(_ sender: NSMenuItem) {
+        guard let action = sender.representedObject as? AutomationMenuAction else { return }
+        do {
+            try action.perform(on: controller) { settingsWindowController.prepareForExternalProfileActivation() }
+        } catch {
+            showError(error)
+        }
     }
-    @objc private func togglePause() { controller.status.isPaused ? controller.resume() : controller.pause() }
     @objc private func restoreAllDisplays() {
         runDisplayRecoveryFlow(runtime: controller, in: nil)
         updateMenu()

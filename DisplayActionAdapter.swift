@@ -90,6 +90,134 @@ enum DisplayActionAdapterError: Error, LocalizedError {
     }
 }
 
+// CADisplayMode describes the physical signal, not the scaled CoreGraphics desktop.
+struct DisplayColorMode: Hashable {
+    let width: Int
+    let height: Int
+    let refreshMilliHz: Int
+    let bitDepth: Int
+    let encoding: String
+    let dynamicRange: String
+    var isVirtual = false
+    var isVRR = false
+
+    var preference: ColorPreference {
+        ColorPreference(bitDepth: bitDepth, encoding: encoding, dynamicRange: dynamicRange)
+    }
+
+    func hasSameTiming(as other: Self) -> Bool {
+        width == other.width && height == other.height && refreshMilliHz == other.refreshMilliHz
+            && isVirtual == other.isVirtual && isVRR == other.isVRR
+    }
+}
+
+struct DisplayColorModes {
+    let current: DisplayColorMode
+    let options: [DisplayColorMode]
+
+    init(current: DisplayColorMode, available: [DisplayColorMode]) {
+        self.current = current
+        var seen = Set<DisplayColorMode>()
+        var choices = available.filter { $0.hasSameTiming(as: current) && seen.insert($0).inserted }
+        if !seen.contains(current) { choices.insert(current, at: 0) }
+        options = choices
+    }
+
+    func preferredMode(for preference: ColorPreference) -> DisplayColorMode? {
+        if let exact = options.first(where: { preference.matches($0.preference) }) { return exact }
+        guard preference.allowsFallback else { return nil }
+        for encoding in ["RGBFullRange", "YCbCr444LimitedRange"] {
+            if let fallback = options.first(where: {
+                $0.dynamicRange == "SDR" && $0.bitDepth == 8 && $0.encoding == encoding
+            }) { return fallback }
+        }
+        return nil
+    }
+}
+
+enum DisplayColorModeError: LocalizedError {
+    case unavailable, stale, busy, unconfirmed, locked, ambiguous
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable: return "macOS 未提供可用的色彩模式。"
+        case .locked: return "请先取消色彩模式锁定，再选择其他模式。"
+        case .ambiguous: return "无法唯一识别这台显示器，不能自动恢复色彩模式。"
+        case .stale: return "显示器或可用色彩模式已变化，请刷新后重新选择。"
+        case .busy: return "正在确认上一次色彩模式切换，请稍后再试。"
+        case .unconfirmed: return "未能确认所选色彩模式已生效，请检查当前模式和显示器连接。"
+        }
+    }
+}
+
+// A session lives only for one query or submission. Never keep native mode objects in UI commands.
+struct DisplayColorModeSession {
+    let modes: DisplayColorModes
+    let select: (DisplayColorMode) throws -> Void
+}
+
+protocol DisplayColorModeProviding {
+    func colorModeSession(for runtimeID: UInt32) throws -> DisplayColorModeSession
+}
+
+extension CoreGraphicsDisplayAdapter: DisplayColorModeProviding {
+    // The process-wide CADisplay list can outlive a connector change. Refresh the list,
+    // not the individual display (which can reset the user's selected mode).
+    static func refreshColorDisplays() {
+        let update = NSSelectorFromString("updateDisplays")
+        guard let type = NSClassFromString("CADisplay") as? NSObject.Type, type.responds(to: update) else { return }
+        _ = type.perform(update)
+    }
+
+    func colorModeSession(for runtimeID: UInt32) throws -> DisplayColorModeSession {
+        let list = NSSelectorFromString("displays")
+        let setter = NSSelectorFromString("setCurrentMode:")
+        guard let type = NSClassFromString("CADisplay") as? NSObject.Type, type.responds(to: list),
+              let displays = type.perform(list)?.takeUnretainedValue() as? [NSObject],
+              let display = displays.first(where: {
+                  ($0.displayValue("displayId") as? NSNumber)?.uint32Value == runtimeID
+              }), let active = display.displayValue("currentMode") as? NSObject,
+              let current = Self.signalMode(active) else { throw DisplayColorModeError.unavailable }
+
+        var objects: [DisplayColorMode: NSObject] = [:]
+        var available: [DisplayColorMode] = []
+        if display.responds(to: setter), let modes = display.displayValue("availableModes") as? [NSObject] {
+            for object in modes {
+                guard let mode = Self.signalMode(object, matching: current), objects[mode] == nil else { continue }
+                objects[mode] = object
+                available.append(mode)
+            }
+        }
+        return DisplayColorModeSession(modes: DisplayColorModes(current: current, available: available)) { mode in
+            guard let object = objects[mode] else { throw DisplayColorModeError.stale }
+            _ = display.perform(setter, with: object)
+        }
+    }
+
+    private static func signalMode(_ object: NSObject, matching current: DisplayColorMode? = nil) -> DisplayColorMode? {
+        guard let width = object.displayValue("width") as? Int, width > 0,
+              let height = object.displayValue("height") as? Int, height > 0,
+              let rate = object.displayValue("refreshRate") as? Double, rate.isFinite, rate >= 0,
+              let milliHz = Int(exactly: (rate * 1000).rounded()) else { return nil }
+        if let current, width != current.width || height != current.height || milliHz != current.refreshMilliHz {
+            return nil
+        }
+        guard let depth = object.displayValue("bitDepth") as? Int, depth > 0,
+              let encoding = object.displayValue("colorMode") as? String, !encoding.isEmpty,
+              let range = object.displayValue("hdrMode") as? String, !range.isEmpty else { return nil }
+        return DisplayColorMode(width: width, height: height, refreshMilliHz: milliHz, bitDepth: depth,
+                                encoding: encoding, dynamicRange: range,
+                                isVirtual: object.displayValue("isVirtual") as? Bool ?? false,
+                                isVRR: object.displayValue("isVRR") as? Bool ?? false)
+    }
+}
+
+private extension NSObject {
+    func displayValue(_ key: String) -> Any? {
+        responds(to: NSSelectorFromString(key)) ? value(forKey: key) : nil
+    }
+}
+
 private typealias CGSConfigureDisplayEnabledFunction = @convention(c) (
     CGDisplayConfigRef,
     CGDirectDisplayID,

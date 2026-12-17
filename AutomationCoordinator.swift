@@ -159,6 +159,15 @@ struct DisplayRecoveryBatchResult: Equatable {
     var hasRetryableTargets: Bool { !unresolvedTargets.isEmpty }
 }
 
+extension ObservedDisplaySnapshot {
+    func hasUniqueActiveDisplay(_ key: EvaluatedDisplayKey) -> Bool {
+        guard let identity = key.stableIdentity, identity.isReliable, identity.family == key.family,
+              !key.family.isVirtual, key.runtimeID != 0 else { return false }
+        let matches = displays.filter { $0.state.isOnline && $0.stableIdentity == identity }
+        return matches.count == 1 && matches[0].state.isActive && matches[0].runtimeID == key.runtimeID
+    }
+}
+
 struct AutomationRuntimeStatus: Equatable {
     var configuration: AppConfiguration
     var inventory: ObservedDisplaySnapshot
@@ -180,6 +189,12 @@ struct AutomationRuntimeStatus: Equatable {
     var externalSettingsGenerationSource: PersistenceGenerationSource? = nil
     var externalSettingsErrorDescription: String? = nil
     var externalActiveProfileID: UUID? = nil
+    var colorWarnings: [StableDisplayIdentity: String] = [:]
+
+    func colorPreference(for display: EvaluatedDisplayKey) -> ColorPreference? {
+        guard let identity = display.stableIdentity else { return nil }
+        return configuration.deviceHistory.first { $0.target == .exact(identity) }?.colorPreference
+    }
 
     var isCatalogValid: Bool { profileCatalog.invalidProfiles.isEmpty }
 
@@ -234,6 +249,9 @@ protocol DisplayManagingRuntime: AnyObject {
     @discardableResult func reloadProfileCatalog() -> AutomationRuntimeStatus
     @discardableResult func updateConfiguration(_ configuration: AppConfiguration, applyImmediately: Bool) throws -> AutomationRuntimeStatus
     @discardableResult func performManualAction(runtimeID: UInt32, action: DisplayAction) throws -> AutomationRuntimeStatus
+    func colorModes(for display: EvaluatedDisplayKey) throws -> DisplayColorModes
+    func setColorPreference(_ preference: ColorPreference?, for display: EvaluatedDisplayKey) throws
+    @MainActor func setColorMode(_ mode: DisplayColorMode, for display: EvaluatedDisplayKey) async throws
     func prepareDisplayRecovery(only targets: [DisplayRecoveryTarget]?) throws -> DisplayRecoveryPlan
     @discardableResult func restoreDisplays(_ plan: DisplayRecoveryPlan) -> DisplayRecoveryBatchResult
     func pause()
@@ -269,6 +287,12 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     private var pendingEvaluation: AutomationScheduledTask?
     private var pollingTask: AutomationScheduledTask?
     private var generation = 0
+    private var isChangingColorMode = false
+    private var colorCheck: AutomationScheduledTask?
+    private var colorWatch: AutomationScheduledTask?
+    private var colorNotBefore: Date?
+    private var colorAttempts: [StableDisplayIdentity: [Date]] = [:]
+    private var pendingColor: (display: EvaluatedDisplayKey, mode: DisplayColorMode)?
     private var manualTopologyBaseline: Set<String>?
     private var manualRecoverySelfTopologyChanges: Set<String>?
     private var automaticNotBefore: Date?
@@ -423,6 +447,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         manualTopologyBaseline = nil
         manualRecoverySelfTopologyChanges = nil
         currentStatus.pauseReason = nil
+        restartColorProtection(after: configuration.automatic.startupStabilizationSeconds)
         do {
             let snapshot = try observeAndNormalize()
             currentStatus.inventory = snapshot
@@ -445,11 +470,14 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         pendingEvaluation = nil
         pollingTask?.cancel()
         pollingTask = nil
+        stopColorProtection()
     }
 
     func handleWake() {
         lock.lock()
         defer { lock.unlock() }
+        colorAttempts.removeAll()
+        scheduleColorCheck(after: max(debounceSeconds, configuration.automatic.wakeStabilizationSeconds))
         guard configuration.automatic.isEnabled else { return }
         scheduleEvaluation(after: configuration.automatic.wakeStabilizationSeconds, trigger: "wake")
     }
@@ -457,6 +485,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     func handleDisplayEvent() {
         lock.lock()
         defer { lock.unlock() }
+        scheduleColorCheck(after: debounceSeconds)
         handleObservedTrigger(trigger: "display-event", delay: debounceSeconds)
     }
 
@@ -581,6 +610,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         // The selector is now durable. A later stale check may stop hardware, but
         // must never roll back or select another Profile.
         configuration = activatedConfiguration
+        restartColorProtection()
         activeProfile = activatedProfile
         baseDiagnostics.removeAll {
             $0.code == .configurationUnavailable || $0.code == .configurationFallback
@@ -876,7 +906,9 @@ final class AutomationCoordinator: DisplayManagingRuntime {
             currentStatus.settingsGenerationSource = .primary
             refreshPersistenceRepairState()
         }
+        let historyChanged = candidate.deviceHistory != configuration.deviceHistory
         configuration = candidate
+        if historyChanged { restartColorProtection() }
         self.activeProfile = profile
         currentStatus.activeProfile = profile
         currentStatus.configuration = candidate
@@ -898,6 +930,193 @@ final class AutomationCoordinator: DisplayManagingRuntime {
             publishStatus()
         }
         return currentStatus
+    }
+
+    private func stopColorProtection() {
+        colorCheck?.cancel()
+        colorCheck = nil
+        colorWatch?.cancel()
+        colorWatch = nil
+        colorNotBefore = nil
+        pendingColor = nil
+    }
+
+    private func restartColorProtection(after delay: TimeInterval = 0) {
+        stopColorProtection()
+        currentStatus.colorWarnings.removeAll()
+        guard configuration.deviceHistory.contains(where: { $0.colorPreference != nil }) else { return }
+        // Some signal-only changes don't generate a CoreGraphics reconfiguration event.
+        colorWatch = scheduler.schedule(after: 8, repeating: 8) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if self.colorCheck == nil { self.checkProtectedColors() }
+        }
+        scheduleColorCheck(after: max(delay, debounceSeconds))
+    }
+
+    private func scheduleColorCheck(after delay: TimeInterval) {
+        guard colorWatch != nil else { return }
+        let deadline = max(colorNotBefore ?? scheduler.now, scheduler.now.addingTimeInterval(delay))
+        colorNotBefore = deadline
+        colorCheck?.cancel()
+        colorCheck = scheduler.schedule(after: deadline.timeIntervalSince(scheduler.now), repeating: nil) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard self.colorNotBefore == deadline else { return }
+            self.colorCheck = nil
+            self.colorNotBefore = nil
+            self.checkProtectedColors()
+        }
+    }
+
+    // Submit at most one change per pass. A write can change the modes available on other displays.
+    private func checkProtectedColors() {
+        guard settingsIsWritable, runtimeStateIsWritable, !isChangingColorMode else { return }
+        let snapshot: ObservedDisplaySnapshot
+        do { snapshot = try adapter.observe(configuration: configuration, runtimeState: runtimeState) }
+        catch { log("[COLOR] inventory failed: \(error.localizedDescription)"); return }
+        let previousWarnings = currentStatus.colorWarnings
+        let pending = pendingColor
+        pendingColor = nil
+        // Verify the last submission before another screen can renegotiate the shared link.
+        if let pending, let identity = pending.display.stableIdentity {
+            let confirmed = snapshot.hasUniqueActiveDisplay(pending.display)
+                && (try? colorSession(for: pending.display, in: snapshot).modes.current) == pending.mode
+            log("[COLOR] display=\(pending.display.runtimeID) protected confirmed=\(confirmed)")
+            if !confirmed {
+                currentStatus.colorWarnings[identity] = "色彩模式未生效，已保留系统输出。"
+            }
+        }
+        defer {
+            if pending != nil || previousWarnings != currentStatus.colorWarnings {
+                currentStatus.inventory = snapshot
+                publishStatus()
+            }
+        }
+        for record in configuration.deviceHistory {
+            guard let preference = record.colorPreference, case .exact(let identity) = record.target else { continue }
+            guard let id = snapshot.displays.first(where: { $0.state.isActive && $0.stableIdentity == identity })?.runtimeID else {
+                currentStatus.colorWarnings[identity] = nil
+                colorAttempts[identity] = nil
+                continue
+            }
+            let key = EvaluatedDisplayKey(runtimeID: id, stableIdentity: identity, family: identity.family)
+            guard snapshot.hasUniqueActiveDisplay(key) else {
+                currentStatus.colorWarnings[identity] = DisplayColorModeError.ambiguous.localizedDescription
+                continue
+            }
+            do {
+                let session = try colorSession(for: key, in: snapshot)
+                let modes = session.modes
+                if let pending, pending.display == key, pending.mode != modes.current { continue }
+                guard let target = modes.preferredMode(for: preference) else {
+                    currentStatus.colorWarnings[identity] = "首选模式不可用，已保留当前模式。"
+                    continue
+                }
+                if modes.current == target {
+                    currentStatus.colorWarnings[identity] = preference.matches(target.preference)
+                        ? nil : "首选模式不可用，正在使用备用模式。"
+                    continue
+                }
+                // Bound retries even when competing displays or another utility undo each other's changes.
+                let now = scheduler.now
+                let recent = colorAttempts[identity, default: []].filter { now.timeIntervalSince($0) < suppressionSeconds }
+                guard recent.count < maximumActionAttempts else {
+                    currentStatus.colorWarnings[identity] = "色彩模式反复变化，已暂缓重试。"
+                    continue
+                }
+                colorAttempts[identity] = recent + [now]
+                try session.select(target)
+                pendingColor = (key, target)
+                log("[COLOR] display=\(id) protected requested=\(target)")
+                scheduleColorCheck(after: 1)
+                break
+            } catch {
+                currentStatus.colorWarnings[identity] = error.localizedDescription
+            }
+        }
+    }
+
+    func setColorPreference(_ preference: ColorPreference?, for display: EvaluatedDisplayKey) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let identity = display.stableIdentity, identity.isReliable, identity.family == display.family,
+              !identity.family.isVirtual else { throw DisplayColorModeError.ambiguous }
+        let snapshot = try observeAndNormalize()
+        guard let index = configuration.deviceHistory.firstIndex(where: { $0.target == .exact(identity) }),
+              settingsIsWritable else { throw ConfigurationStoreError.configurationMissing }
+        let previous = configuration.deviceHistory[index].colorPreference
+        if let preference {
+            guard snapshot.hasUniqueActiveDisplay(display) else { throw DisplayColorModeError.ambiguous }
+            let expected = try previous ?? colorSession(for: display, in: snapshot).modes.current.preference
+            guard preference.matches(expected) else { throw DisplayColorModeError.stale }
+        }
+        var candidate = configuration
+        candidate.deviceHistory[index].colorPreference = preference
+        try updateConfiguration(candidate, applyImmediately: false)
+        colorAttempts[identity] = nil
+    }
+
+    func colorModes(for display: EvaluatedDisplayKey) throws -> DisplayColorModes {
+        lock.lock()
+        defer { lock.unlock() }
+        return try colorSession(for: display, in: currentStatus.inventory).modes
+    }
+
+    private func colorSession(for key: EvaluatedDisplayKey, in snapshot: ObservedDisplaySnapshot) throws -> DisplayColorModeSession {
+        guard key.runtimeID != 0, key.family.isValid, !key.family.isVirtual,
+              snapshot.displays.contains(where: {
+                  $0.state.isActive && $0.runtimeID == key.runtimeID && $0.family == key.family
+                      && $0.stableIdentity == key.stableIdentity
+              }) else { throw DisplayColorModeError.stale }
+        guard let provider = adapter as? DisplayColorModeProviding else { throw DisplayColorModeError.unavailable }
+        return try provider.colorModeSession(for: key.runtimeID)
+    }
+
+    private func submitColorMode(_ mode: DisplayColorMode, for key: EvaluatedDisplayKey) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isChangingColorMode, pendingColor == nil else { throw DisplayColorModeError.busy }
+        let before = try observeAndNormalize()
+        guard currentStatus.colorPreference(for: key) == nil else { throw DisplayColorModeError.locked }
+        let session = try colorSession(for: key, in: before)
+        guard session.modes.options.contains(mode) else { throw DisplayColorModeError.stale }
+        guard session.modes.current != mode else { return false }
+        try session.select(mode)
+        isChangingColorMode = true
+        if currentStatus.pauseReason != .explicit {
+            currentStatus.pauseReason = .manualDisplayAction
+            manualTopologyBaseline = onlineTopology(in: before)
+            manualRecoverySelfTopologyChanges = nil
+        }
+        log("[COLOR] display=\(key.runtimeID) requested=\(mode)")
+        return true
+    }
+
+    private func finishManualColorChange() {
+        lock.lock()
+        defer { lock.unlock() }
+        isChangingColorMode = false
+        scheduleColorCheck(after: debounceSeconds)
+    }
+
+    @MainActor
+    func setColorMode(_ mode: DisplayColorMode, for display: EvaluatedDisplayKey) async throws {
+        guard try submitColorMode(mode, for: display) else { return }
+        defer { finishManualColorChange() }
+        // WindowServer can settle asynchronously or choose a different signal during hot-plug.
+        for delay in [100, 300, 600] {
+            try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+            if let status = try? refresh(),
+               let session = try? colorSession(for: display, in: status.inventory), session.modes.current == mode {
+                log("[COLOR] display=\(display.runtimeID) confirmed=\(mode)")
+                return
+            }
+        }
+        log("[COLOR] display=\(display.runtimeID) result=unconfirmed")
+        throw DisplayColorModeError.unconfirmed
     }
 
     @discardableResult

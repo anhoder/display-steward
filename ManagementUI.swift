@@ -1324,6 +1324,151 @@ private enum DisplayTableEntry { case section(String); case display(DisplayPrese
 private final class AliasTextField: NSTextField { var rowID: String? }
 private final class DisplayActionButton: NSButton { var rowID: String? }
 
+// AppKit can inspect a nested status menu before sending menuNeedsUpdate.
+final class DisplayColorMenu: NSMenu, NSMenuDelegate {
+    private let runtime: DisplayManagingRuntime
+    private let display: EvaluatedDisplayKey
+    private weak var picker: NSPopUpButton?
+    private var observedMode: DisplayColorMode?
+    private var shownPreference: ColorPreference?
+
+    init(runtime: DisplayManagingRuntime, display: EvaluatedDisplayKey, picker: NSPopUpButton? = nil) {
+        self.runtime = runtime
+        self.display = display
+        self.picker = picker
+        super.init(title: "色彩模式")
+        autoenablesItems = false
+        delegate = self
+        if let picker {
+            picker.menu = self
+            picker.setAccessibilityLabel(title)
+            picker.target = self
+            picker.action = #selector(choose(_:))
+        }
+        reload()
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func menuNeedsUpdate(_ menu: NSMenu) { reload() }
+
+    private func reload() {
+        removeAllItems()
+        let status = runtime.status
+        shownPreference = status.colorPreference(for: display)
+        observedMode = nil
+        do {
+            let modes = try runtime.colorModes(for: display)
+            observedMode = modes.current
+            var selected: NSMenuItem?
+            for mode in modes.options {
+                let item = addItem(withTitle: mode.title, action: #selector(choose(_:)), keyEquivalent: "")
+                item.representedObject = mode
+                item.target = self
+                item.isEnabled = shownPreference == nil
+                if mode == modes.current {
+                    selected = item
+                    item.state = .on
+                }
+            }
+            picker?.select(selected)
+            // A disabled pop-up cannot reopen to discover options after link negotiation.
+            picker?.isEnabled = shownPreference == nil
+            if modes.options.count == 1 {
+                addItem(withTitle: "当前连接没有其他可用模式", action: nil, keyEquivalent: "").isEnabled = false
+            }
+        } catch {
+            addItem(withTitle: error.localizedDescription, action: nil, keyEquivalent: "").isEnabled = false
+            picker?.selectItem(at: 0)
+            picker?.isEnabled = shownPreference == nil
+        }
+        guard picker == nil else { return }
+        addItem(.separator())
+        let lock = addItem(withTitle: "锁定当前色彩模式", action: #selector(toggleLock), keyEquivalent: "")
+        lock.target = self
+        lock.state = shownPreference == nil ? .off : .on
+        lock.isEnabled = shownPreference != nil || (observedMode != nil && status.inventory.hasUniqueActiveDisplay(display))
+        if let preference = shownPreference {
+            addItem(withTitle: "首选：\(preference.title)", action: nil, keyEquivalent: "").isEnabled = false
+            let fallback = addItem(withTitle: "首选不可用时允许降级", action: #selector(toggleFallback), keyEquivalent: "")
+            fallback.target = self
+            fallback.state = preference.allowsFallback ? .on : .off
+            fallback.toolTip = Self.fallbackHint
+            if let warning = display.stableIdentity.flatMap({ status.colorWarnings[$0] }) {
+                addItem(withTitle: warning, action: nil, keyEquivalent: "").isEnabled = false
+            }
+        } else if !status.inventory.hasUniqueActiveDisplay(display) {
+            addItem(withTitle: "缺少唯一硬件标识，无法锁定", action: nil, keyEquivalent: "").isEnabled = false
+        }
+    }
+
+    static let fallbackHint = "先尝试 8-bit SDR RGB 全范围，再尝试 8-bit SDR YCbCr 4:4:4；均不可用时保留当前模式。"
+
+    func protectionControls() -> NSView {
+        let status = runtime.status
+        let lock = NSButton(checkboxWithTitle: "锁定当前色彩模式", target: self, action: #selector(toggleLock))
+        lock.state = shownPreference == nil ? .off : .on
+        lock.isEnabled = shownPreference != nil || (observedMode != nil && status.inventory.hasUniqueActiveDisplay(display))
+        let stack = NSStackView(views: [lock])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = InterfaceMetrics.space1
+        if let preference = shownPreference {
+            stack.addArrangedSubview(makeLabel("首选：\(preference.title)", style: .secondary))
+            let fallback = NSButton(checkboxWithTitle: "首选不可用时允许降级", target: self, action: #selector(toggleFallback))
+            fallback.state = preference.allowsFallback ? .on : .off
+            stack.addArrangedSubview(fallback)
+            let hint = makeLabel(Self.fallbackHint, style: .secondary)
+            hint.preferredMaxLayoutWidth = 340
+            stack.addArrangedSubview(hint)
+            if let warning = display.stableIdentity.flatMap({ status.colorWarnings[$0] }) {
+                let label = makeLabel(warning, style: .secondary)
+                label.textColor = InterfaceColors.warning
+                stack.addArrangedSubview(label)
+            }
+        } else if !status.inventory.hasUniqueActiveDisplay(display) {
+            stack.addArrangedSubview(makeLabel("缺少唯一硬件标识，无法锁定", style: .secondary))
+        }
+        return stack
+    }
+
+    @objc private func toggleLock() {
+        savePreference(shownPreference == nil ? observedMode?.preference : nil)
+    }
+
+    @objc private func toggleFallback() {
+        guard var preference = shownPreference else { return }
+        preference.allowsFallback.toggle()
+        savePreference(preference)
+    }
+
+    private func savePreference(_ preference: ColorPreference?) {
+        do {
+            guard runtime.status.colorPreference(for: display) == shownPreference else { throw DisplayColorModeError.stale }
+            try runtime.setColorPreference(preference, for: display)
+        } catch {
+            showPresentationError(error, message: "无法更新色彩模式锁定", in: picker?.window)
+            _ = try? runtime.refresh()
+        }
+        reload()
+    }
+
+    @objc private func choose(_ sender: AnyObject) {
+        let item = (sender as? NSMenuItem) ?? picker?.selectedItem
+        guard let mode = item?.representedObject as? DisplayColorMode else { return }
+        picker?.isEnabled = false
+        Task { @MainActor in
+            do {
+                try await runtime.setColorMode(mode, for: display)
+            } catch {
+                showPresentationError(error, message: "色彩模式切换未完成", in: picker?.window)
+            }
+            reload()
+        }
+    }
+}
+
 final class DisplaysPageViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     let viewModel: DisplaysViewModel
     private let onLastActiveSafetyBlock: () -> Void
@@ -1415,7 +1560,14 @@ final class DisplaysPageViewController: NSViewController, NSTableViewDataSource,
             [makeLabel("厂商 ID", style: .secondary), makeLabel(String(row.family.vendorID))], [makeLabel("型号 ID", style: .secondary), makeLabel(String(row.family.modelID))], [makeLabel("序列号", style: .secondary), makeLabel(serial)],
             [makeLabel("稳定标识", style: .secondary), makeLabel(row.stableIdentitySummary)], [makeLabel("运行 ID", style: .secondary), makeLabel(runtimeID)]
         ]
-        let grid = NSGridView(views: rows); grid.rowSpacing = InterfaceMetrics.space2; grid.columnSpacing = InterfaceMetrics.space4; grid.column(at: 0).xPlacement = .trailing; grid.column(at: 1).xPlacement = .leading; return grid
+        let grid = NSGridView(views: rows)
+        if let display = row.colorModeTarget {
+            let picker = NSPopUpButton(frame: .zero, pullsDown: false)
+            let menu = DisplayColorMenu(runtime: viewModel.runtime, display: display, picker: picker)
+            grid.insertRow(at: 2, with: [makeLabel("色彩模式", style: .secondary), picker])
+            grid.insertRow(at: 3, with: [NSGridCell.emptyContentView, menu.protectionControls()])
+        }
+        grid.rowSpacing = InterfaceMetrics.space2; grid.columnSpacing = InterfaceMetrics.space4; grid.column(at: 0).xPlacement = .trailing; grid.column(at: 1).xPlacement = .leading; return grid
     }
     func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
     func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { entries.indices.contains(row) && { if case .section = entries[row] { return true }; return false }() }
@@ -1440,7 +1592,13 @@ final class DisplaysPageViewController: NSViewController, NSTableViewDataSource,
         guard let field = obj.object as? AliasTextField, let rowID = field.rowID else { return }
         do { _ = try viewModel.setAlias(field.stringValue, for: rowID); selectedRowID = rowID; refreshFromRuntime() } catch { showPresentationError(error, message: "无法保存显示器别名", in: view.window) }
     }
-    @objc private func refreshClicked() { do { _ = try viewModel.refresh(); refreshFromRuntime() } catch { showPresentationError(error, message: "无法刷新显示器状态", in: view.window) } }
+    @objc private func refreshClicked() {
+        do {
+            CoreGraphicsDisplayAdapter.refreshColorDisplays()
+            _ = try viewModel.refresh()
+            refreshFromRuntime()
+        } catch { showPresentationError(error, message: "无法刷新显示器状态", in: view.window) }
+    }
     @objc private func restoreAllClicked() {
         runDisplayRecoveryFlow(runtime: viewModel.runtime, in: view.window)
         refreshFromRuntime()

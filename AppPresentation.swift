@@ -119,6 +119,26 @@ enum RuleConditionKind: CaseIterable {
     }
 }
 
+extension DisplayColorMode {
+    var title: String { preference.title }
+}
+
+extension ColorPreference {
+    var title: String {
+        let signal: String
+        switch encoding {
+        case "auto": signal = "自动"
+        case "RGBFullRange", "HDR10_RGBFullRange": signal = "RGB · 全范围"
+        case "RGBLimitedRange", "HDR10_RGBLimitedRange": signal = "RGB · 有限范围"
+        case "YCbCr444LimitedRange", "HDR10_444LimitedRange": signal = "YCbCr 4:4:4 · 有限范围"
+        case "YCbCr422LimitedRange", "HDR10_422LimitedRange": signal = "YCbCr 4:2:2 · 有限范围"
+        case "YCbCr420LimitedRange", "HDR10_420LimitedRange": signal = "YCbCr 4:2:0 · 有限范围"
+        default: signal = encoding
+        }
+        return "\(bitDepth)-bit · \(dynamicRange) · \(signal)"
+    }
+}
+
 struct DisplayPresentationRow: Equatable {
     var id: String
     var runtimeID: UInt32?
@@ -147,6 +167,11 @@ struct DisplayPresentationRow: Equatable {
     var secondaryName: String? {
         let trimmed = alias?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return trimmed.isEmpty || trimmed == systemName ? nil : systemName
+    }
+
+    var colorModeTarget: EvaluatedDisplayKey? {
+        guard state.isActive, let runtimeID, runtimeID != 0, family.isValid, !family.isVirtual else { return nil }
+        return EvaluatedDisplayKey(runtimeID: runtimeID, stableIdentity: stableIdentity, family: family)
     }
 
     var kindName: String { isBuiltIn ? "内置显示器" : "外接显示器" }
@@ -201,10 +226,33 @@ struct SettingsSummaryPresentation: Equatable {
     var recoveryNotice: String?
 }
 
+enum AutomationMenuAction: String {
+    case enable = "启用自动化"
+    case pause = "暂停自动化"
+    case resume = "继续自动化"
+
+    init(status: AutomationRuntimeStatus) {
+        if !status.configuration.automatic.isEnabled { self = .enable }
+        else { self = status.isPaused ? .resume : .pause }
+    }
+
+    func perform(on runtime: DisplayManagingRuntime, prepareForEnable: () throws -> Bool) throws {
+        guard self == AutomationMenuAction(status: runtime.status) else { return }
+        switch self {
+        case .enable:
+            guard try prepareForEnable() else { return }
+            var configuration = runtime.status.configuration
+            guard !configuration.automatic.isEnabled else { return }
+            configuration.automatic.isEnabled = true
+            try runtime.updateConfiguration(configuration, applyImmediately: true)
+        case .pause: runtime.pause()
+        case .resume: runtime.resume()
+        }
+    }
+}
+
 struct MenuPresentation: Equatable {
-    var automaticEnabled: Bool
-    var pauseTitle: String
-    var pauseEnabled: Bool
+    var automationAction: AutomationMenuAction
     var lastEvaluationSummary: String
     var displays: [DisplayPresentationRow]
     var restoreAllEnabled: Bool
@@ -397,9 +445,7 @@ enum PresentationText {
 
     static func menu(status: AutomationRuntimeStatus) -> MenuPresentation {
         MenuPresentation(
-            automaticEnabled: status.configuration.automatic.isEnabled,
-            pauseTitle: status.isPaused ? "继续自动化" : "暂停自动化",
-            pauseEnabled: status.configuration.automatic.isEnabled || status.isPaused,
+            automationAction: AutomationMenuAction(status: status),
             lastEvaluationSummary: evaluationSummary(status.lastEvaluation, trigger: status.lastTrigger),
             displays: displayRows(status: status),
             restoreAllEnabled: !status.recoveryPlan.isEmpty,
@@ -453,7 +499,7 @@ enum PresentationText {
             guard let external = status.externalApplicationSettings else { return notices }
             var differences: [String] = []
             if external.hotKey != status.configuration.hotKey { differences.append("全局快捷键") }
-            if external.deviceHistory != status.configuration.deviceHistory { differences.append("显示器历史与别名") }
+            if external.deviceHistory != status.configuration.deviceHistory { differences.append("显示器历史、别名与色彩锁定") }
             notices.append(ApplicationSettingsReloadNoticePresentation(
                 title: "磁盘应用设置与当前运行值不同",
                 explanation: "检测到磁盘上的\(differences.joined(separator: "、"))发生变化。重新加载没有应用这些变化，也没有注册磁盘中的全局快捷键；当前运行值保持不变。若要采用磁盘值，请保存当前工作后重启应用，或修复文件后重试。若同时发现当前配置档变化，本次也不会应用。",

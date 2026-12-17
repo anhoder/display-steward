@@ -17,6 +17,9 @@ Display Steward is a native macOS menu bar app that manages display enable/disab
 - **Last-active-display protection**: Prevents rules or manual actions from disabling the last usable display.
 - **Recoverable state**: Records disable and restore operations initiated by the app that have not yet been confirmed complete.
 - **Manual control**: The menu bar can enable, disable, or restore managed displays.
+- **Menu bar automation**: One command offers Enable, Pause, or Resume based on the current state. Pausing leaves the saved Profile enabled. To turn automation off persistently, uncheck Enable Automation in Settings and save the Profile.
+- **Color mode**: Use Displays → a display → Color Mode in the menu bar or Manage Displays in Settings. The checked signal is current. Choices depend on the current resolution, refresh rate and connected displays; RGB cannot be forced when unavailable. Switching pauses automation and does not change a Profile. This feature relies on private macOS interfaces and may be unavailable on some systems or displays.
+- **Lock current color mode**: Select a signal, then lock it for that uniquely identified display. The app restores it after startup, wake, reconnection or mode changes without changing resolution or refresh rate, even when rule automation is off or paused. If unavailable, the current signal stays in place unless fallback is enabled: first 8-bit SDR full-range RGB, then 8-bit SDR limited-range YCbCr 4:4:4. The preferred mode returns when available. Unlock before choosing a different signal.
 - **Global hotkey**: Default `⌃⌥⌘M` toggles the built-in display; configurable in Settings.
 
 Display Steward only manages display enable/disable state. It does not modify the main display, arrangement, resolution, refresh rate, scaling, HDR, or color configuration.

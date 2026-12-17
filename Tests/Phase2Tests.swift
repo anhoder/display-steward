@@ -103,7 +103,21 @@ private final class Clock: AutomationScheduling {
     }
 }
 
-private final class FakeAdapter: DisplayRuntimeAdapting {
+private final class FakeAdapter: DisplayRuntimeAdapting, DisplayColorModeProviding {
+    var signals: [UInt32: DisplayColorModes] = [:]
+    var submittedModes: [DisplayColorMode] = []
+    var acceptMode = true
+
+    func colorModeSession(for runtimeID: UInt32) throws -> DisplayColorModeSession {
+        guard let modes = signals[runtimeID] else { throw DisplayColorModeError.unavailable }
+        return DisplayColorModeSession(modes: modes) { mode in
+            self.submittedModes.append(mode)
+            if self.acceptMode {
+                self.signals[runtimeID] = DisplayColorModes(current: mode, available: modes.options)
+            }
+        }
+    }
+
     var templates: [UInt32: ObservedDisplay]
     var live: [UInt32: ObservableDisplayState]
     var transactions: [[DisplayActionRequest]] = []
@@ -350,10 +364,174 @@ private func fixture(
     )
 }
 
+@MainActor private func testColorChanges() async throws {
+    let f = try fixture(config([]), [display(3, external1, externalFamily)])
+    defer { try? FileManager.default.removeItem(at: f.root) }
+    let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+    let rgb = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 59940, bitDepth: 10, encoding: "RGBFullRange", dynamicRange: "SDR")
+    let hdr = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 59940, bitDepth: 10, encoding: "HDR10_RGBFullRange", dynamicRange: "HDR10")
+    let yuv = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 59940, bitDepth: 8, encoding: "YCbCr422LimitedRange", dynamicRange: "SDR")
+    let faster = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 60000, bitDepth: 10, encoding: "RGBFullRange", dynamicRange: "SDR")
+    let smaller = DisplayColorMode(width: 1920, height: 1080, refreshMilliHz: 59940, bitDepth: 10, encoding: "RGBFullRange", dynamicRange: "SDR")
+    var adaptive = hdr
+    adaptive.isVRR = true
+    var virtual = rgb
+    virtual.isVirtual = true
+    let modes = DisplayColorModes(current: yuv, available: [faster, adaptive, virtual, rgb, smaller, hdr, rgb, yuv])
+    try equal(modes.options, [rgb, hdr, yuv], "color choices changed resolution/rate or duplicated signals")
+    f.adapter.signals[3] = modes
+    try await f.coordinator.setColorMode(rgb, for: key)
+    try equal(try f.coordinator.colorModes(for: key).current, rgb, "new signal was not read back")
+    try equal(f.coordinator.status.pauseReason, .manualDisplayAction, "manual change did not pause rules")
+    try await f.coordinator.setColorMode(rgb, for: key)
+    f.adapter.signals[3] = DisplayColorModes(current: yuv, available: [yuv])
+    do {
+        try await f.coordinator.setColorMode(rgb, for: key)
+        throw Failure(description: "lost RGB option still submitted")
+    } catch DisplayColorModeError.stale {}
+    f.adapter.signals[3] = modes
+    f.adapter.add(display(3, external2, externalFamily))
+    do {
+        try await f.coordinator.setColorMode(rgb, for: key)
+        throw Failure(description: "recycled runtime ID targeted another screen")
+    } catch DisplayColorModeError.stale {}
+    try equal(f.adapter.submittedModes, [rgb], "stale or redundant mode written")
+    f.adapter.add(display(3, external1, externalFamily))
+    f.adapter.acceptMode = false
+    do {
+        try await f.coordinator.setColorMode(hdr, for: key)
+        throw Failure(description: "ignored HDR request reported success")
+    } catch DisplayColorModeError.unconfirmed {}
+    try equal(try f.coordinator.colorModes(for: key).current, yuv, "ignored request overwrote observed signal")
+}
+
 @main
 private enum Phase2Tests {
-    static func main() {
+    @MainActor static func main() async {
         var runner = Runner()
+        do {
+            try await testColorChanges()
+            runner.count += 1
+            print("PASS color switches retain timing, revalidate identity and verify hardware readback")
+        } catch { runner.failures.append("FAIL color mode switching: \(error)") }
+
+        runner.run("saved color lock follows identity and timing with rules off, paused, woken and stopped") {
+            let f = try fixture(config([], automatic: false, stabilization: 3), [display(3, external1, externalFamily)])
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            let rgb = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 160000, bitDepth: 10, encoding: "RGBFullRange", dynamicRange: "SDR")
+            let lower = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 60000, bitDepth: 10, encoding: "RGBFullRange", dynamicRange: "SDR")
+            let yuv = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 60000, bitDepth: 8, encoding: "YCbCr422LimitedRange", dynamicRange: "SDR")
+            f.adapter.signals[3] = DisplayColorModes(current: rgb, available: [rgb])
+            f.coordinator.start()
+            try f.coordinator.setColorPreference(rgb.preference, for: key)
+            f.coordinator.stop()
+            let runtime = try AutomationCoordinator(configurationStore: f.configurationStore, runtimeStateStore: f.stateStore,
+                                                   adapter: f.adapter, scheduler: f.clock, debounceSeconds: 1)
+            let drift = DisplayColorModes(current: yuv, available: [yuv, lower, rgb])
+            f.adapter.signals[3] = drift
+            runtime.start()
+            runtime.handleDisplayEvent()
+            f.clock.advance(2)
+            try expect(f.adapter.submittedModes.isEmpty, "event shortened startup stabilization")
+            f.clock.advance(2)
+            try equal(f.adapter.submittedModes, [lower], "restart did not preserve the new timing")
+            try expect(!runtime.status.configuration.automatic.isEnabled && !runtime.status.isPaused, "restoration changed rule state")
+            runtime.pause()
+            f.adapter.signals[3] = drift
+            runtime.handleWake()
+            runtime.handleDisplayEvent()
+            f.clock.advance(2)
+            try equal(f.adapter.submittedModes.count, 1, "early wake restoration")
+            f.clock.advance(2)
+            try equal(f.adapter.submittedModes, [lower, lower], "explicit pause disabled color protection")
+            try equal(runtime.status.pauseReason, .explicit, "color protection resumed rules")
+            f.adapter.add(display(3, external2, externalFamily))
+            f.adapter.signals[3] = drift
+            runtime.handleDisplayEvent()
+            f.clock.advance(2)
+            try equal(f.adapter.submittedModes.count, 2, "recycled ID inherited lock")
+            f.adapter.add(display(7, external1, externalFamily))
+            f.adapter.signals[7] = drift
+            runtime.handleDisplayEvent()
+            f.clock.advance(2)
+            try equal(f.adapter.signals[7]?.current, lower, "new runtime ID did not restore")
+            try equal(f.adapter.signals[3]?.current, yuv, "another display changed")
+            let reconnected = EvaluatedDisplayKey(runtimeID: 7, stableIdentity: external1, family: externalFamily)
+            try runtime.setColorPreference(nil, for: reconnected)
+            f.adapter.signals[7] = drift
+            runtime.handleDisplayEvent()
+            f.clock.advance(20)
+            try equal(f.adapter.signals[7]?.current, yuv, "unlock did not stop restoration")
+            try equal(try f.configurationStore.load().configuration.deviceHistory.first { $0.target == .exact(external1) }?.colorPreference, nil, "unlock not persisted")
+            try expect(f.adapter.transactions.isEmpty, "color protection ran enable/disable actions")
+        }
+
+        runner.run("unavailable preference preserves signal unless fallback opted in and returns when supported") {
+            let f = try fixture(config([], automatic: false), [display(3, external1, externalFamily)])
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            func signal(_ encoding: String, bits: Int = 8, range: String = "SDR") -> DisplayColorMode {
+                DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 60000, bitDepth: bits, encoding: encoding, dynamicRange: range)
+            }
+            let rgb = signal("RGBFullRange", bits: 10), rgb8 = signal("RGBFullRange")
+            let yuv = signal("YCbCr422LimitedRange"), full = signal("YCbCr444LimitedRange")
+            let hdr = signal("HDR10_RGBFullRange", bits: 10, range: "HDR10")
+            f.adapter.signals[3] = DisplayColorModes(current: rgb, available: [rgb])
+            f.coordinator.start()
+            try f.coordinator.setColorPreference(rgb.preference, for: key)
+            f.adapter.signals[3] = DisplayColorModes(current: yuv, available: [full, hdr, rgb8])
+            f.clock.advance(2)
+            try expect(f.adapter.submittedModes.isEmpty && f.coordinator.status.colorWarnings[external1] != nil, "strict preference silently downgraded")
+            var preference = rgb.preference
+            preference.allowsFallback = true
+            try f.coordinator.setColorPreference(preference, for: key)
+            f.clock.advance(2)
+            try equal(f.adapter.signals[3]?.current, rgb8, "8-bit full RGB must win over YCbCr and HDR")
+            f.adapter.signals[3] = DisplayColorModes(current: yuv, available: [hdr, full])
+            f.coordinator.handleDisplayEvent()
+            f.clock.advance(2)
+            try equal(f.adapter.signals[3]?.current, full, "missing 4:4:4 fallback")
+            f.adapter.signals[3] = DisplayColorModes(current: yuv, available: [hdr])
+            f.coordinator.handleDisplayEvent()
+            f.clock.advance(2)
+            try equal(f.adapter.signals[3]?.current, yuv, "unrequested HDR applied")
+            f.adapter.signals[3] = DisplayColorModes(current: yuv, available: [hdr, rgb8, rgb])
+            f.clock.advance(9)
+            try equal(f.adapter.signals[3]?.current, rgb, "watch did not recover the original preference")
+            try equal(f.coordinator.status.colorWarnings[external1], nil, "stale fallback warning")
+            f.coordinator.stop()
+        }
+
+        runner.run("ambiguous displays and rejected color changes cannot cause an event loop") {
+            let f = try fixture(config([], automatic: false), [display(3, external1, externalFamily)], attempts: 1)
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            let rgb = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 60000, bitDepth: 10, encoding: "RGBFullRange", dynamicRange: "SDR")
+            let yuv = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 60000, bitDepth: 8, encoding: "YCbCr422LimitedRange", dynamicRange: "SDR")
+            f.adapter.signals[3] = DisplayColorModes(current: rgb, available: [rgb, yuv])
+            f.coordinator.start()
+            do {
+                try f.coordinator.setColorPreference(yuv.preference, for: key)
+                throw Failure(description: "stale menu locked an unobserved mode")
+            } catch DisplayColorModeError.stale {}
+            try f.coordinator.setColorPreference(rgb.preference, for: key)
+            f.adapter.add(display(4, external1, externalFamily))
+            f.adapter.signals[3] = DisplayColorModes(current: yuv, available: [rgb, yuv])
+            f.clock.advance(2)
+            try expect(f.adapter.submittedModes.isEmpty, "ambiguous identity was targeted")
+            f.adapter.setState(nil, runtimeID: 4)
+            f.adapter.acceptMode = false
+            f.coordinator.handleDisplayEvent()
+            f.clock.advance(2)
+            try expect(f.coordinator.status.colorWarnings[external1] != nil, "failed readback not surfaced")
+            f.coordinator.handleDisplayEvent()
+            f.clock.advance(18)
+            try equal(f.adapter.submittedModes, [rgb], "rejected mode caused repeated writes")
+            f.coordinator.stop()
+            f.clock.advance(60)
+            try equal(f.adapter.submittedModes, [rgb], "protection survived shutdown")
+        }
 
         runner.run("inventory truth includes active online mirror disabled and history states") {
             let source = Facts([

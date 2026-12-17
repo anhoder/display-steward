@@ -381,6 +381,19 @@ private enum Phase1TestMain {
             try expectEqual(analysis.stateSequence.first, analysis.stateSequence.last, "cycle sequence must close")
         }
 
+        runner.run("color protection requires an exact display and remains optional for old settings") {
+            var config = AppConfiguration.default
+            config.deviceHistory = [.init(target: .family(externalFamily), name: "Monitor", isBuiltIn: false)]
+            let original = try JSONEncoder().encode(config)
+            let decoded = try JSONDecoder().decode(AppConfiguration.self, from: original)
+            try expectEqual(decoded.deviceHistory.first?.colorPreference, nil, "old config unexpectedly enabled color protection")
+            config.deviceHistory[0].colorPreference = ColorPreference(bitDepth: 10, encoding: "RGBFullRange", dynamicRange: "SDR")
+            do {
+                try config.validate()
+                throw TestFailure(description: "family lock could change all monitors of the same model")
+            } catch is ConfigurationValidationError {}
+        }
+
         runner.run("Profile and Application Settings schemas round-trip and validate identity") {
             let profileID = id("000000000061")
             let settings = ApplicationSettings(

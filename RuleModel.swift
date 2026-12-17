@@ -204,11 +204,24 @@ struct HotKeyConfiguration: Codable, Equatable {
     static let `default` = HotKeyConfiguration(keyCode: 46, modifiers: 0x1900)
 }
 
+// The link timing is deliberately not part of the preference.
+struct ColorPreference: Codable, Equatable {
+    let bitDepth: Int
+    let encoding: String
+    let dynamicRange: String
+    var allowsFallback = false
+
+    func matches(_ other: ColorPreference) -> Bool {
+        bitDepth == other.bitDepth && encoding == other.encoding && dynamicRange == other.dynamicRange
+    }
+}
+
 struct KnownDisplay: Codable, Equatable {
     var target: DisplayTarget
     var name: String?
     var isBuiltIn: Bool
     var alias: String? = nil
+    var colorPreference: ColorPreference? = nil
 }
 
 struct ApplicationSettings: Codable, Equatable {
@@ -411,6 +424,13 @@ struct AppConfiguration: Codable, Equatable {
         var historyTargets = Set<DisplayTarget>()
         for (index, display) in deviceHistory.enumerated() {
             validate(target: display.target, path: "deviceHistory[\(index)].target", issues: &issues)
+            if let preference = display.colorPreference {
+                guard case .exact(let identity) = display.target, !identity.family.isVirtual,
+                      preference.bitDepth > 0, !preference.encoding.isEmpty, !preference.dynamicRange.isEmpty else {
+                    issues.append(.init(path: "deviceHistory[\(index)].colorPreference", message: "requires an exact physical display and a valid signal"))
+                    continue
+                }
+            }
             if !historyTargets.insert(display.target).inserted {
                 issues.append(.init(path: "deviceHistory[\(index)].target", message: "duplicate display history target"))
             }

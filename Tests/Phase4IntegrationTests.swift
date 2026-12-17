@@ -649,7 +649,7 @@ private enum Phase4IntegrationTests {
                 try equal(status.configuration.rules.first?.name, "规则页面更新", "later status update overwrote rule draft")
                 try expect(status.configuration.automatic.isEnabled, "settings automatic update was lost")
                 let menu = PresentationText.menu(status: status)
-                try expect(menu.automaticEnabled, "menu presentation saw a different configuration")
+                try equal(menu.automationAction, .pause, "running automation should offer pause")
                 try equal(menu.displays.first(where: { $0.runtimeID == 2 })?.title, "演示屏", "menu presentation missed display update")
                 let persisted = try configurationStore.load().configuration
                 try equal(persisted, status.configuration, "status and JSON diverged")
@@ -830,6 +830,27 @@ private enum Phase4IntegrationTests {
             }
         }
 
+        runner.run("one menu command enables, pauses and resumes without disabling the Profile") {
+            try withTemporaryDirectory { root in
+                let store = ConfigurationStore(rootURL: root, legacyDefaults: nil)
+                try store.save(stableConfiguration(automatic: false))
+                let runtime = try coordinator(root: root, adapter: IntegrationAdapter(displays: []))
+                func action() -> AutomationMenuAction { PresentationText.menu(status: runtime.status).automationAction }
+                runtime.pause()
+                try equal(action(), .enable, "a disabled Profile cannot resume a transient pause")
+                try action().perform(on: runtime) { true }
+                try equal(action(), .pause, "enable did not start automation")
+                let pause = action()
+                try pause.perform(on: runtime) { false }
+                try equal(action(), .resume, "pause did not offer resume")
+                try equal(try store.load().activeProfile.automatic.isEnabled, true, "pause disabled the saved Profile")
+                try pause.perform(on: runtime) { false }
+                try expect(runtime.status.isPaused, "stale pause command resumed automation")
+                try action().perform(on: runtime) { false }
+                try equal(action(), .pause, "resume did not restart automation")
+            }
+        }
+
         runner.run("dirty guard cancellation blocks the status-menu Automation toggle") {
             try withTemporaryDirectory { root in
                 let store = ConfigurationStore(rootURL: root, legacyDefaults: nil)
@@ -839,17 +860,10 @@ private enum Phase4IntegrationTests {
                 settings.setProfileName("仍未保存")
                 try expect(settings.isDirty, "Automation guard setup did not create a dirty draft")
 
-                let allowed = try settings.prepareForExternalProfileActivation { .cancel }
-                var writeCount = 0
-                if allowed {
-                    writeCount += 1
-                    var configuration = runtime.status.configuration
-                    configuration.automatic.isEnabled.toggle()
-                    _ = try runtime.updateConfiguration(configuration, applyImmediately: true)
+                try PresentationText.menu(status: runtime.status).automationAction.perform(on: runtime) {
+                    try settings.prepareForExternalProfileActivation { .cancel }
                 }
 
-                try expect(!allowed, "cancelled dirty guard allowed Automation toggle")
-                try equal(writeCount, 0, "Automation toggle wrote after dirty-guard cancellation")
                 try expect(settings.isDirty, "Automation cancellation discarded the Profile draft")
                 try equal(settings.draftProfile?.name, "仍未保存", "Automation cancellation overwrote the Profile draft")
                 try expect(!runtime.status.configuration.automatic.isEnabled, "Automation changed despite cancellation")

@@ -7,7 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Color choices refresh after switching display cables. A temporarily unavailable signal no longer leaves the Settings picker disabled.
+
 ### Added
+
+- Inspect and switch per-display color depth, SDR/HDR, RGB/YCbCr, sampling and range combinations from Settings or the menu bar without changing resolution or refresh rate.
+- Lock a display's preferred color mode across reconnections and restarts, with optional 8-bit SDR fallback independent of rule automation.
 
 - Change detection now logs the full display inventory (runtime ID, name, built-in/main flags, state including app-disabled recovery records, vendor/model family, serial, mirror target, and mode) on every display-event and poll trigger, so topology transitions that leave a display disabled are diagnosable in the log. Automatic evaluation logs now include the matched rule names alongside their IDs and attribute every winning action and conflict to its source rule.
 - English README as the default document; Chinese README moved to `README.cn.md`.
@@ -18,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The menu bar now shows a single automation command: Enable, Pause, or Resume.
 - LaunchAgent plist is now a machine-independent template rendered by `install.sh`;
   hardcoded user paths were removed.
 - CI publishes a universal (arm64 + x86_64) app and a DMG alongside the zip
