@@ -299,8 +299,9 @@ private final class ManualDisplayMenuCommand: NSObject {
     }
 }
 
-private final class AppDelegate: NSObject, NSApplicationDelegate {
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var controller: DisplayController!
+    private var statusMenuCursorMonitor: Any?
     private var settingsWindowController: SettingsWindowController!
     private var statusItem: NSStatusItem!
     private var observer: NSObjectProtocol?
@@ -620,6 +621,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let presentation = PresentationText.menu(status: status)
         let menu = NSMenu()
         menu.minimumWidth = InterfaceMetrics.menuMinimumWidth
+        menu.delegate = self
 
         let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
@@ -763,6 +765,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         quitItem.target = self
         menu.addItem(quitItem)
         statusItem.menu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusItem?.menu else { return }
+        NSCursor.pointingHand.set()
+        if statusMenuCursorMonitor == nil {
+            statusMenuCursorMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { event in
+                NSCursor.pointingHand.set()
+                return event
+            }
+        }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusItem?.menu else { return }
+        if let statusMenuCursorMonitor {
+            NSEvent.removeMonitor(statusMenuCursorMonitor)
+            self.statusMenuCursorMonitor = nil
+        }
+        NSCursor.arrow.set()
     }
 
     @objc private func openSettings() { settingsWindowController.show() }
