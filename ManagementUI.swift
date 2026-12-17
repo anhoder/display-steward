@@ -2021,6 +2021,14 @@ private enum DisplayTableEntry { case section(String); case display(DisplayPrese
 private final class AliasTextField: NSTextField { var rowID: String? }
 private final class DisplayActionButton: NSButton { var rowID: String? }
 private final class DisplayConnectionSwitch: ColoredSwitch { var rowID: String? }
+private enum GeometryControlProperty { case displayMode, refreshRate, rotation }
+private final class GeometryModePicker: NSPopUpButton { var display: EvaluatedDisplayKey? }
+private final class GeometryRefreshPicker: NSPopUpButton { var display: EvaluatedDisplayKey? }
+private final class GeometryRotationPicker: NSPopUpButton { var display: EvaluatedDisplayKey? }
+private final class GeometryLockButton: NSButton {
+    var display: EvaluatedDisplayKey?
+    var property: GeometryControlProperty = .displayMode
+}
 
 // AppKit can inspect a nested status menu before sending menuNeedsUpdate.
 final class DisplayColorMenu: NSMenu, NSMenuDelegate {
@@ -2161,6 +2169,208 @@ final class DisplayColorMenu: NSMenu, NSMenuDelegate {
             }
             reload()
         }
+    }
+}
+
+final class DisplayGeometryMenu: NSMenu, NSMenuDelegate {
+    enum Kind {
+        case displayMode
+        case refreshRate
+        case rotation
+
+        var title: String {
+            switch self {
+            case .displayMode: return "显示模式"
+            case .refreshRate: return "刷新率"
+            case .rotation: return "旋转"
+            }
+        }
+
+        var lockTitle: String {
+            switch self {
+            case .displayMode: return "锁定当前显示模式"
+            case .refreshRate: return "锁定当前刷新率"
+            case .rotation: return "锁定当前旋转"
+            }
+        }
+    }
+
+    private let runtime: DisplayManagingRuntime
+    private let display: EvaluatedDisplayKey
+    private let kind: Kind
+
+    init(runtime: DisplayManagingRuntime, display: EvaluatedDisplayKey, kind: Kind) {
+        self.runtime = runtime
+        self.display = display
+        self.kind = kind
+        super.init(title: kind.title)
+        autoenablesItems = false
+        delegate = self
+        reload()
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func menuNeedsUpdate(_ menu: NSMenu) { reload() }
+
+    private func isLocked(_ status: AutomationRuntimeStatus) -> Bool {
+        switch kind {
+        case .displayMode: return status.displayModePreference(for: display) != nil
+        case .refreshRate: return status.refreshRatePreference(for: display) != nil
+        case .rotation: return status.rotationPreference(for: display) != nil
+        }
+    }
+
+    private func reload() {
+        removeAllItems()
+        let status = runtime.status
+        let locked = isLocked(status)
+        let modePreference = status.displayModePreference(for: display)
+        let refreshPreference = status.refreshRatePreference(for: display)
+        let rotationPreference = status.rotationPreference(for: display)
+        let geometry: DisplayGeometry?
+        do {
+            geometry = try runtime.displayGeometry(for: display)
+        } catch {
+            geometry = nil
+            let unavailable = addItem(
+                withTitle: error.localizedDescription,
+                action: nil,
+                keyEquivalent: ""
+            )
+            unavailable.isEnabled = false
+        }
+        if let geometry {
+            switch kind {
+            case .displayMode:
+                let selectedPreference = modePreference ?? geometry.current.preference
+                for option in geometry.resolutionOptions {
+                    let item = addItem(withTitle: option.title, action: #selector(chooseResolution(_:)), keyEquivalent: "")
+                    item.representedObject = option
+                    item.target = self
+                    item.state = option == selectedPreference ? .on : .off
+                    item.isEnabled = !locked
+                }
+            case .refreshRate:
+                let rates = geometry.refreshRateOptions(for: geometry.current.preference)
+                let selectedRate = refreshPreference ?? geometry.current.refreshRate
+                for rate in rates {
+                    let item = addItem(withTitle: DisplayGeometryText.refreshRate(rate), action: #selector(chooseRefresh(_:)), keyEquivalent: "")
+                    item.representedObject = NSNumber(value: rate)
+                    item.target = self
+                    item.state = abs(rate - selectedRate) < 0.01 ? .on : .off
+                    item.isEnabled = !locked
+                }
+                if rates.isEmpty {
+                    let empty = addItem(withTitle: "当前模式没有可选刷新率", action: nil, keyEquivalent: "")
+                    empty.isEnabled = false
+                }
+            case .rotation:
+                if geometry.supportsRotation {
+                    let selectedRotation = rotationPreference ?? geometry.rotationDegrees
+                    for degrees in DisplayGeometryText.rotations {
+                        let item = addItem(withTitle: DisplayGeometryText.rotation(degrees), action: #selector(chooseRotation(_:)), keyEquivalent: "")
+                        item.representedObject = NSNumber(value: degrees)
+                        item.target = self
+                        item.state = abs(degrees - selectedRotation) < 0.5 ? .on : .off
+                        item.isEnabled = !locked
+                    }
+                } else {
+                    let unavailable = addItem(withTitle: "旋转控制不可用", action: nil, keyEquivalent: "")
+                    unavailable.isEnabled = false
+                }
+            }
+        }
+        addItem(.separator())
+        let lock = addItem(withTitle: kind.lockTitle, action: #selector(toggleLock), keyEquivalent: "")
+        lock.target = self
+        lock.state = locked ? .on : .off
+        let canLock: Bool
+        switch kind {
+        case .rotation:
+            canLock = geometry?.supportsRotation == true && status.inventory.hasUniqueActiveDisplay(display)
+        default:
+            canLock = geometry != nil && status.inventory.hasUniqueActiveDisplay(display)
+        }
+        lock.isEnabled = locked || canLock
+        if let identity = display.stableIdentity, let warning = status.geometryWarnings[identity] {
+            let warningItem = addItem(withTitle: warning, action: nil, keyEquivalent: "")
+            warningItem.isEnabled = false
+        }
+    }
+
+    @objc private func chooseResolution(_ sender: NSMenuItem) {
+        guard let preference = sender.representedObject as? DisplayModePreference else { return }
+        Task { @MainActor in
+            do {
+                let geometry = try runtime.displayGeometry(for: display)
+                guard let target = geometry.mode(
+                    for: preference,
+                    refreshRate: runtime.status.refreshRatePreference(for: display),
+                    preferredRefreshRate: geometry.current.refreshRate
+                ) else { throw DisplayGeometryError.stale }
+                try await runtime.setDisplayMode(target, for: display)
+            } catch {
+                showPresentationError(error, message: "显示模式切换未完成", in: nil)
+            }
+        }
+    }
+
+    @objc private func chooseRefresh(_ sender: NSMenuItem) {
+        guard let rate = (sender.representedObject as? NSNumber)?.doubleValue else { return }
+        Task { @MainActor in
+            do {
+                try await runtime.setRefreshRate(rate, for: display)
+            } catch {
+                showPresentationError(error, message: "刷新率切换未完成", in: nil)
+            }
+        }
+    }
+
+    @objc private func chooseRotation(_ sender: NSMenuItem) {
+        guard let degrees = (sender.representedObject as? NSNumber)?.doubleValue else { return }
+        Task { @MainActor in
+            do {
+                try await runtime.setRotation(degrees, for: display)
+            } catch {
+                showPresentationError(error, message: "旋转变更未完成", in: nil)
+            }
+        }
+    }
+
+    @objc private func toggleLock() {
+        let status = runtime.status
+        do {
+            switch kind {
+            case .displayMode:
+                if status.displayModePreference(for: display) != nil {
+                    try runtime.setDisplayModePreference(nil, for: display)
+                } else {
+                    let geometry = try runtime.displayGeometry(for: display)
+                    try runtime.setDisplayModePreference(geometry.current.preference, for: display)
+                }
+            case .refreshRate:
+                if status.refreshRatePreference(for: display) != nil {
+                    try runtime.setRefreshRatePreference(nil, for: display)
+                } else {
+                    let geometry = try runtime.displayGeometry(for: display)
+                    guard geometry.current.refreshRate > 0 else { throw DisplayGeometryError.stale }
+                    try runtime.setRefreshRatePreference(geometry.current.refreshRate, for: display)
+                }
+            case .rotation:
+                if status.rotationPreference(for: display) != nil {
+                    try runtime.setRotationPreference(nil, for: display)
+                } else {
+                    let geometry = try runtime.displayGeometry(for: display)
+                    guard geometry.supportsRotation else { throw DisplayGeometryError.rotationUnavailable }
+                    try runtime.setRotationPreference(geometry.rotationDegrees, for: display)
+                }
+            }
+        } catch {
+            showPresentationError(error, message: "无法更新显示锁定", in: nil)
+        }
+        reload()
     }
 }
 
@@ -2392,6 +2602,10 @@ final class DisplaysPageViewController: NSViewController, NSTableViewDataSource,
             addFullWidth(hintLabel)
         }
 
+        if let display = row.geometryTarget {
+            addFullWidth(makeGeometryCard(for: display))
+        }
+
         if let display = row.colorModeTarget {
             let (colorCard, colorContent) = makeDetailCard(title: "色彩模式", systemImage: "paintpalette")
             let picker = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -2434,6 +2648,255 @@ final class DisplaysPageViewController: NSViewController, NSTableViewDataSource,
             forget.isEnabled = row.canForget
             detailStack.addArrangedSubview(forget)
         }
+    }
+
+    private func makeGeometryCard(for display: EvaluatedDisplayKey) -> NSBox {
+        let status = viewModel.runtime.status
+        let modePreference = status.displayModePreference(for: display)
+        let refreshPreference = status.refreshRatePreference(for: display)
+        let rotationPreference = status.rotationPreference(for: display)
+        let geometry: DisplayGeometry?
+        let geometryError: Error?
+        do {
+            geometry = try viewModel.runtime.displayGeometry(for: display)
+            geometryError = nil
+        } catch {
+            geometry = nil
+            geometryError = error
+        }
+
+        let (card, content) = makeDetailCard(title: "显示模式", systemImage: "aspectratio")
+
+        let modePicker = GeometryModePicker(frame: .zero, pullsDown: false)
+        modePicker.display = display
+        modePicker.target = self
+        modePicker.action = #selector(geometryModeChanged(_:))
+        modePicker.setAccessibilityLabel("显示模式")
+        configureGeometryPickerWidth(modePicker, width: 240)
+        if let geometry {
+            let options = geometry.resolutionOptions
+            for option in options {
+                modePicker.addItem(withTitle: option.title)
+                modePicker.item(at: modePicker.numberOfItems - 1)?.representedObject = option
+            }
+            if let index = options.firstIndex(of: geometry.current.preference) {
+                modePicker.selectItem(at: index)
+            }
+            modePicker.isEnabled = modePreference == nil && !options.isEmpty
+        } else {
+            modePicker.addItem(withTitle: geometryError?.localizedDescription ?? DisplayGeometryError.unavailable.localizedDescription)
+            modePicker.selectItem(at: 0)
+            modePicker.isEnabled = false
+        }
+        let modeLock = makeGeometryLockButton(
+            display: display,
+            property: .displayMode,
+            locked: modePreference != nil,
+            enabled: modePreference != nil || (geometry != nil && status.inventory.hasUniqueActiveDisplay(display)),
+            label: "显示模式"
+        )
+        content.addArrangedSubview(geometryRow(title: "模式", picker: modePicker, lock: modeLock))
+
+        let refreshPicker = GeometryRefreshPicker(frame: .zero, pullsDown: false)
+        refreshPicker.display = display
+        refreshPicker.target = self
+        refreshPicker.action = #selector(geometryRefreshChanged(_:))
+        refreshPicker.setAccessibilityLabel("刷新率")
+        configureGeometryPickerWidth(refreshPicker, width: 180)
+        if let geometry {
+            let rates = geometry.refreshRateOptions(for: geometry.current.preference)
+            for rate in rates {
+                refreshPicker.addItem(withTitle: DisplayGeometryText.refreshRate(rate))
+                refreshPicker.item(at: refreshPicker.numberOfItems - 1)?.representedObject = NSNumber(value: rate)
+            }
+            if let index = rates.firstIndex(where: { abs($0 - geometry.current.refreshRate) < 0.01 }) {
+                refreshPicker.selectItem(at: index)
+            } else if rates.isEmpty {
+                refreshPicker.addItem(withTitle: "当前模式没有可选刷新率")
+                refreshPicker.selectItem(at: 0)
+                refreshPicker.isEnabled = false
+            } else {
+                refreshPicker.selectItem(at: 0)
+            }
+            refreshPicker.isEnabled = refreshPreference == nil && !rates.isEmpty
+        } else {
+            refreshPicker.addItem(withTitle: "当前不可用")
+            refreshPicker.selectItem(at: 0)
+            refreshPicker.isEnabled = false
+        }
+        let refreshLock = makeGeometryLockButton(
+            display: display,
+            property: .refreshRate,
+            locked: refreshPreference != nil,
+            enabled: refreshPreference != nil || (geometry != nil && status.inventory.hasUniqueActiveDisplay(display)),
+            label: "刷新率"
+        )
+        content.addArrangedSubview(geometryRow(title: "刷新率", picker: refreshPicker, lock: refreshLock))
+
+        let rotationPicker = GeometryRotationPicker(frame: .zero, pullsDown: false)
+        rotationPicker.display = display
+        rotationPicker.target = self
+        rotationPicker.action = #selector(geometryRotationChanged(_:))
+        rotationPicker.setAccessibilityLabel("旋转")
+        configureGeometryPickerWidth(rotationPicker, width: 120)
+        if let geometry, geometry.supportsRotation {
+            for degrees in DisplayGeometryText.rotations {
+                rotationPicker.addItem(withTitle: DisplayGeometryText.rotation(degrees))
+                rotationPicker.item(at: rotationPicker.numberOfItems - 1)?.representedObject = NSNumber(value: degrees)
+            }
+            if let index = DisplayGeometryText.rotations.firstIndex(where: { abs($0 - geometry.rotationDegrees) < 0.5 }) {
+                rotationPicker.selectItem(at: index)
+            } else {
+                rotationPicker.selectItem(at: 0)
+            }
+            rotationPicker.isEnabled = rotationPreference == nil
+        } else {
+            rotationPicker.addItem(withTitle: geometry?.supportsRotation == false ? "旋转控制不可用" : "当前不可用")
+            rotationPicker.selectItem(at: 0)
+            rotationPicker.isEnabled = false
+        }
+        let rotationLock = makeGeometryLockButton(
+            display: display,
+            property: .rotation,
+            locked: rotationPreference != nil,
+            enabled: rotationPreference != nil || (geometry?.supportsRotation == true && status.inventory.hasUniqueActiveDisplay(display)),
+            label: "旋转"
+        )
+        content.addArrangedSubview(geometryRow(title: "旋转", picker: rotationPicker, lock: rotationLock))
+
+        if let identity = display.stableIdentity, let warning = status.geometryWarnings[identity] {
+            let warningLabel = makeLabel(warning, style: .secondary)
+            warningLabel.textColor = InterfaceColors.warning
+            warningLabel.maximumNumberOfLines = 2
+            content.addArrangedSubview(warningLabel)
+        }
+        return card
+    }
+
+    private func configureGeometryPickerWidth(_ picker: NSPopUpButton, width: CGFloat) {
+        picker.translatesAutoresizingMaskIntoConstraints = false
+        picker.widthAnchor.constraint(equalToConstant: width).isActive = true
+    }
+
+    private func geometryRow(title: String, picker: NSPopUpButton, lock: GeometryLockButton) -> NSView {
+        let caption = makeLabel(title, style: .secondary)
+        caption.alignment = .right
+        caption.translatesAutoresizingMaskIntoConstraints = false
+        caption.widthAnchor.constraint(equalToConstant: 56).isActive = true
+        let row = NSStackView(views: [caption, picker, lock, makeSpacerView()])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = InterfaceMetrics.space2
+        row.translatesAutoresizingMaskIntoConstraints = false
+        return row
+    }
+
+    private func makeGeometryLockButton(
+        display: EvaluatedDisplayKey,
+        property: GeometryControlProperty,
+        locked: Bool,
+        enabled: Bool,
+        label: String
+    ) -> GeometryLockButton {
+        let button = GeometryLockButton(
+            image: makeSymbolImage(locked ? "lock.fill" : "lock.open", pointSize: 12, weight: .medium),
+            target: self,
+            action: #selector(geometryLockToggled(_:))
+        )
+        button.display = display
+        button.property = property
+        button.isBordered = false
+        button.contentTintColor = locked ? .controlAccentColor : InterfaceColors.secondaryText
+        button.toolTip = locked ? "取消\(label)锁定" : "锁定当前\(label)"
+        button.setAccessibilityLabel(button.toolTip ?? "")
+        button.isEnabled = enabled
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 24).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        return button
+    }
+
+    @objc private func geometryModeChanged(_ sender: GeometryModePicker) {
+        guard let display = sender.display,
+              let preference = sender.selectedItem?.representedObject as? DisplayModePreference else { return }
+        sender.isEnabled = false
+        Task { @MainActor in
+            do {
+                let geometry = try viewModel.runtime.displayGeometry(for: display)
+                guard let target = geometry.mode(
+                    for: preference,
+                    refreshRate: viewModel.runtime.status.refreshRatePreference(for: display),
+                    preferredRefreshRate: geometry.current.refreshRate
+                ) else { throw DisplayGeometryError.stale }
+                try await viewModel.runtime.setDisplayMode(target, for: display)
+            } catch {
+                showPresentationError(error, message: "显示模式切换未完成", in: view.window)
+            }
+            refreshFromRuntime()
+        }
+    }
+
+    @objc private func geometryRefreshChanged(_ sender: GeometryRefreshPicker) {
+        guard let display = sender.display,
+              let rate = (sender.selectedItem?.representedObject as? NSNumber)?.doubleValue else { return }
+        sender.isEnabled = false
+        Task { @MainActor in
+            do {
+                try await viewModel.runtime.setRefreshRate(rate, for: display)
+            } catch {
+                showPresentationError(error, message: "刷新率切换未完成", in: view.window)
+            }
+            refreshFromRuntime()
+        }
+    }
+
+    @objc private func geometryRotationChanged(_ sender: GeometryRotationPicker) {
+        guard let display = sender.display,
+              let degrees = (sender.selectedItem?.representedObject as? NSNumber)?.doubleValue else { return }
+        sender.isEnabled = false
+        Task { @MainActor in
+            do {
+                try await viewModel.runtime.setRotation(degrees, for: display)
+            } catch {
+                showPresentationError(error, message: "旋转变更未完成", in: view.window)
+            }
+            refreshFromRuntime()
+        }
+    }
+
+    @objc private func geometryLockToggled(_ sender: GeometryLockButton) {
+        guard let display = sender.display else { return }
+        let status = viewModel.runtime.status
+        do {
+            switch sender.property {
+            case .displayMode:
+                if status.displayModePreference(for: display) != nil {
+                    try viewModel.runtime.setDisplayModePreference(nil, for: display)
+                } else {
+                    let geometry = try viewModel.runtime.displayGeometry(for: display)
+                    try viewModel.runtime.setDisplayModePreference(geometry.current.preference, for: display)
+                }
+            case .refreshRate:
+                if status.refreshRatePreference(for: display) != nil {
+                    try viewModel.runtime.setRefreshRatePreference(nil, for: display)
+                } else {
+                    let geometry = try viewModel.runtime.displayGeometry(for: display)
+                    guard geometry.current.refreshRate > 0 else { throw DisplayGeometryError.stale }
+                    try viewModel.runtime.setRefreshRatePreference(geometry.current.refreshRate, for: display)
+                }
+            case .rotation:
+                if status.rotationPreference(for: display) != nil {
+                    try viewModel.runtime.setRotationPreference(nil, for: display)
+                } else {
+                    let geometry = try viewModel.runtime.displayGeometry(for: display)
+                    guard geometry.supportsRotation else { throw DisplayGeometryError.rotationUnavailable }
+                    try viewModel.runtime.setRotationPreference(geometry.rotationDegrees, for: display)
+                }
+            }
+        } catch {
+            showPresentationError(error, message: "无法更新显示锁定", in: view.window)
+        }
+        refreshFromRuntime()
     }
 
     private func makeConnectionControl(for row: DisplayPresentationRow) -> NSView {

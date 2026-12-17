@@ -123,6 +123,39 @@ extension DisplayColorMode {
     var title: String { preference.title }
 }
 
+extension DisplayModePreference {
+    var title: String {
+        let base = "\(logicalWidth)×\(logicalHeight)"
+        if isHiDPI { return "\(base) · HiDPI" }
+        if pixelWidth != logicalWidth || pixelHeight != logicalHeight {
+            return "\(base) · \(pixelWidth)×\(pixelHeight)"
+        }
+        return base
+    }
+}
+
+extension DisplayModeOption {
+    var title: String {
+        "\(preference.title) · \(DisplayGeometryText.refreshRate(refreshRate))"
+    }
+}
+
+enum DisplayGeometryText {
+    static let rotations: [Double] = [0, 90, 180, 270]
+
+    static func refreshRate(_ rate: Double) -> String {
+        guard rate.isFinite, rate > 0 else { return "刷新率未知" }
+        if abs(rate.rounded() - rate) < 0.01 {
+            return "\(Int(rate.rounded())) Hz"
+        }
+        return String(format: "%.2f Hz", rate)
+    }
+
+    static func rotation(_ degrees: Double) -> String {
+        "\(Int(degrees.rounded()))°"
+    }
+}
+
 extension ColorPreference {
     var title: String {
         let signal: String
@@ -181,6 +214,8 @@ struct DisplayPresentationRow: Equatable {
         guard state.isActive, let runtimeID, runtimeID != 0, family.isValid, !family.isVirtual else { return nil }
         return EvaluatedDisplayKey(runtimeID: runtimeID, stableIdentity: stableIdentity, family: family)
     }
+
+    var geometryTarget: EvaluatedDisplayKey? { colorModeTarget }
 
     var kindName: String { isBuiltIn ? "内置显示器" : "外接显示器" }
     var stateSummary: String {

@@ -394,6 +394,54 @@ private enum Phase1TestMain {
             } catch is ConfigurationValidationError {}
         }
 
+        runner.run("display geometry preferences require exact physical displays and valid values") {
+            var config = AppConfiguration.default
+            config.deviceHistory = [.init(target: .family(externalFamily), name: "Monitor", isBuiltIn: false)]
+            let old = try JSONDecoder().decode(AppConfiguration.self, from: JSONEncoder().encode(config))
+            try expectEqual(old.deviceHistory.first?.displayModePreference, nil, "old config unexpectedly enabled mode lock")
+            try expectEqual(old.deviceHistory.first?.refreshRatePreference, nil, "old config unexpectedly enabled refresh lock")
+            try expectEqual(old.deviceHistory.first?.rotationPreference, nil, "old config unexpectedly enabled rotation lock")
+
+            config.deviceHistory[0].displayModePreference = DisplayModePreference(
+                logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 3840, pixelHeight: 2160
+            )
+            do {
+                try config.validate()
+                throw TestFailure(description: "family geometry lock was accepted")
+            } catch is ConfigurationValidationError {}
+
+            var exact = AppConfiguration.default
+            exact.deviceHistory = [.init(target: .exact(externalIdentity1), name: "External", isBuiltIn: false)]
+            exact.deviceHistory[0].displayModePreference = DisplayModePreference(
+                logicalWidth: 1920, logicalHeight: 1080, pixelWidth: 3840, pixelHeight: 2160
+            )
+            exact.deviceHistory[0].refreshRatePreference = 59.94
+            exact.deviceHistory[0].rotationPreference = 90
+            try exact.validate()
+            let roundTrip = try JSONDecoder().decode(AppConfiguration.self, from: JSONEncoder().encode(exact))
+            try expectEqual(roundTrip, exact, "geometry preferences did not round-trip")
+
+            exact.deviceHistory[0].refreshRatePreference = 0
+            do {
+                try exact.validate()
+                throw TestFailure(description: "zero refresh lock was accepted")
+            } catch is ConfigurationValidationError {}
+            exact.deviceHistory[0].refreshRatePreference = 60
+            exact.deviceHistory[0].rotationPreference = 45
+            do {
+                try exact.validate()
+                throw TestFailure(description: "non-right-angle rotation lock was accepted")
+            } catch is ConfigurationValidationError {}
+            exact.deviceHistory[0].rotationPreference = 90
+            exact.deviceHistory[0].displayModePreference = DisplayModePreference(
+                logicalWidth: 0, logicalHeight: 1080, pixelWidth: 3840, pixelHeight: 2160
+            )
+            do {
+                try exact.validate()
+                throw TestFailure(description: "zero logical width was accepted")
+            } catch is ConfigurationValidationError {}
+        }
+
         runner.run("Profile and Application Settings schemas round-trip and validate identity") {
             let profileID = id("000000000061")
             let settings = ApplicationSettings(

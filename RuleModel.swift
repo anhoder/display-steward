@@ -65,6 +65,57 @@ struct DisplayModeDetails: Codable, Equatable {
     var scaleFactor: Double?
 }
 
+struct DisplayModePreference: Codable, Hashable {
+    let logicalWidth: Int
+    let logicalHeight: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+
+    var isHiDPI: Bool { pixelWidth > logicalWidth || pixelHeight > logicalHeight }
+
+    var rotated: DisplayModePreference {
+        DisplayModePreference(
+            logicalWidth: logicalHeight,
+            logicalHeight: logicalWidth,
+            pixelWidth: pixelHeight,
+            pixelHeight: pixelWidth
+        )
+    }
+
+    func matches(_ option: DisplayModeOption) -> Bool {
+        logicalWidth == option.logicalWidth && logicalHeight == option.logicalHeight
+            && pixelWidth == option.pixelWidth && pixelHeight == option.pixelHeight
+    }
+
+    func matches(_ details: DisplayModeDetails) -> Bool {
+        logicalWidth == details.logicalWidth && logicalHeight == details.logicalHeight
+            && pixelWidth == details.pixelWidth && pixelHeight == details.pixelHeight
+    }
+}
+
+struct DisplayModeOption: Hashable {
+    let logicalWidth: Int
+    let logicalHeight: Int
+    let pixelWidth: Int
+    let pixelHeight: Int
+    let refreshMilliHz: Int
+
+    var refreshRate: Double { Double(refreshMilliHz) / 1000 }
+    var preference: DisplayModePreference {
+        DisplayModePreference(
+            logicalWidth: logicalWidth,
+            logicalHeight: logicalHeight,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight
+        )
+    }
+
+    func refreshMatches(_ rate: Double) -> Bool {
+        guard rate.isFinite, rate > 0 else { return false }
+        return abs(refreshRate - rate) < 0.01
+    }
+}
+
 
 struct ObservedDisplay: Codable, Equatable {
     var runtimeID: UInt32?
@@ -222,6 +273,13 @@ struct KnownDisplay: Codable, Equatable {
     var isBuiltIn: Bool
     var alias: String? = nil
     var colorPreference: ColorPreference? = nil
+    var displayModePreference: DisplayModePreference? = nil
+    var refreshRatePreference: Double? = nil
+    var rotationPreference: Double? = nil
+
+    var hasGeometryPreference: Bool {
+        displayModePreference != nil || refreshRatePreference != nil || rotationPreference != nil
+    }
 }
 
 struct ApplicationSettings: Codable, Equatable {
@@ -428,6 +486,31 @@ struct AppConfiguration: Codable, Equatable {
                 guard case .exact(let identity) = display.target, !identity.family.isVirtual,
                       preference.bitDepth > 0, !preference.encoding.isEmpty, !preference.dynamicRange.isEmpty else {
                     issues.append(.init(path: "deviceHistory[\(index)].colorPreference", message: "requires an exact physical display and a valid signal"))
+                    continue
+                }
+            }
+            if display.hasGeometryPreference {
+                guard case .exact(let identity) = display.target, !identity.family.isVirtual else {
+                    issues.append(.init(path: "deviceHistory[\(index)].displayModePreference", message: "display geometry preferences require an exact physical display"))
+                    continue
+                }
+            }
+            if let mode = display.displayModePreference {
+                guard mode.logicalWidth > 0, mode.logicalHeight > 0,
+                      mode.pixelWidth > 0, mode.pixelHeight > 0 else {
+                    issues.append(.init(path: "deviceHistory[\(index)].displayModePreference", message: "must contain positive logical and pixel dimensions"))
+                    continue
+                }
+            }
+            if let refresh = display.refreshRatePreference {
+                guard refresh.isFinite, refresh > 0, refresh <= 1000 else {
+                    issues.append(.init(path: "deviceHistory[\(index)].refreshRatePreference", message: "must be a positive finite refresh rate"))
+                    continue
+                }
+            }
+            if let rotation = display.rotationPreference {
+                guard rotation.isFinite, [0.0, 90.0, 180.0, 270.0].contains(rotation) else {
+                    issues.append(.init(path: "deviceHistory[\(index)].rotationPreference", message: "must be 0, 90, 180, or 270 degrees"))
                     continue
                 }
             }

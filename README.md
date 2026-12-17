@@ -20,9 +20,10 @@ Display Steward is a native macOS menu bar app that manages display enable/disab
 - **Menu bar automation**: One command offers Enable, Pause, or Resume based on the current state. Pausing leaves the saved Profile enabled. To turn automation off persistently, uncheck Enable Automation in Settings and save the Profile.
 - **Color mode**: Use a display's Color Mode item in the menu bar or the 显示器 tab in Settings. The checked signal is current. Choices depend on the current resolution, refresh rate and connected displays; RGB cannot be forced when unavailable. Switching pauses automation and does not change a Profile. This feature relies on private macOS interfaces and may be unavailable on some systems or displays.
 - **Lock current color mode**: Select a signal, then lock it for that uniquely identified display. The app restores it after startup, wake, reconnection or mode changes without changing resolution or refresh rate, even when rule automation is off or paused. If unavailable, the current signal stays in place unless fallback is enabled: first 8-bit SDR full-range RGB, then 8-bit SDR limited-range YCbCr 4:4:4. The preferred mode returns when available. Unlock before choosing a different signal.
+- **Display mode, refresh rate, and rotation**: Use Display Mode, Refresh Rate, and Rotation in the menu bar or the 显示器 tab in Settings. The mode list includes HiDPI variants that macOS hides from its default low-resolution-only mode list. Switching pauses automation and does not change a Profile. Lock each property separately for a uniquely identified display; the app restores locked values after startup, wake, reconnection, or mode changes even when rule automation is off or paused, and keeps the current value with a visible warning when a locked value is unavailable. Rotation relies on a private SkyLight interface and may be unavailable on some systems or displays.
 - **Global hotkey**: Default `⌃⌥⌘M` toggles the built-in display; configurable in Settings.
 
-Display Steward only manages display enable/disable state. It does not modify the main display, arrangement, resolution, refresh rate, scaling, HDR, or color configuration.
+Display Steward manages display enable/disable state and optional per-display display mode, refresh rate, rotation, and color-mode signal controls with locks. It does not modify the main display, arrangement, scaling, HDR, or color profiles.
 
 ## System Requirements
 
@@ -102,7 +103,7 @@ A dedicated "Presentation" profile whose rules enable the projector by exact ide
 
 If the app disables a display and quits or crashes before the operation settles, it keeps recovery evidence in `runtime-state.json`. On the next launch, use the menu bar restore action to bring managed displays back. Recovery, automation, and manual operations all honor the last-active-display safety constraint at every step.
 
-All scenarios only change display enable/disable state — arrangement, resolution, refresh rate, and color configuration are never touched.
+Rule and Profile scenarios only change display enable/disable state — arrangement, resolution, refresh rate, and color configuration are never touched by rules. Display mode, refresh rate, rotation, and color signal are changed only by explicit manual selection or by an enabled per-display lock.
 
 ## Configuration Files
 

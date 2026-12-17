@@ -190,10 +190,26 @@ struct AutomationRuntimeStatus: Equatable {
     var externalSettingsErrorDescription: String? = nil
     var externalActiveProfileID: UUID? = nil
     var colorWarnings: [StableDisplayIdentity: String] = [:]
+    var geometryWarnings: [StableDisplayIdentity: String] = [:]
 
     func colorPreference(for display: EvaluatedDisplayKey) -> ColorPreference? {
         guard let identity = display.stableIdentity else { return nil }
         return configuration.deviceHistory.first { $0.target == .exact(identity) }?.colorPreference
+    }
+
+    func displayModePreference(for display: EvaluatedDisplayKey) -> DisplayModePreference? {
+        guard let identity = display.stableIdentity else { return nil }
+        return configuration.deviceHistory.first { $0.target == .exact(identity) }?.displayModePreference
+    }
+
+    func refreshRatePreference(for display: EvaluatedDisplayKey) -> Double? {
+        guard let identity = display.stableIdentity else { return nil }
+        return configuration.deviceHistory.first { $0.target == .exact(identity) }?.refreshRatePreference
+    }
+
+    func rotationPreference(for display: EvaluatedDisplayKey) -> Double? {
+        guard let identity = display.stableIdentity else { return nil }
+        return configuration.deviceHistory.first { $0.target == .exact(identity) }?.rotationPreference
     }
 
     var isCatalogValid: Bool { profileCatalog.invalidProfiles.isEmpty }
@@ -252,6 +268,13 @@ protocol DisplayManagingRuntime: AnyObject {
     func colorModes(for display: EvaluatedDisplayKey) throws -> DisplayColorModes
     func setColorPreference(_ preference: ColorPreference?, for display: EvaluatedDisplayKey) throws
     @MainActor func setColorMode(_ mode: DisplayColorMode, for display: EvaluatedDisplayKey) async throws
+    func displayGeometry(for display: EvaluatedDisplayKey) throws -> DisplayGeometry
+    @MainActor func setDisplayMode(_ mode: DisplayModeOption, for display: EvaluatedDisplayKey) async throws
+    @MainActor func setRefreshRate(_ refreshRate: Double, for display: EvaluatedDisplayKey) async throws
+    @MainActor func setRotation(_ degrees: Double, for display: EvaluatedDisplayKey) async throws
+    func setDisplayModePreference(_ preference: DisplayModePreference?, for display: EvaluatedDisplayKey) throws
+    func setRefreshRatePreference(_ preference: Double?, for display: EvaluatedDisplayKey) throws
+    func setRotationPreference(_ preference: Double?, for display: EvaluatedDisplayKey) throws
     func prepareDisplayRecovery(only targets: [DisplayRecoveryTarget]?) throws -> DisplayRecoveryPlan
     @discardableResult func restoreDisplays(_ plan: DisplayRecoveryPlan) -> DisplayRecoveryBatchResult
     func pause()
@@ -293,7 +316,20 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     private var colorNotBefore: Date?
     private var colorAttempts: [StableDisplayIdentity: [Date]] = [:]
     private var pendingColor: (display: EvaluatedDisplayKey, mode: DisplayColorMode)?
+    private var isChangingGeometry = false
+    private var geometryCheck: AutomationScheduledTask?
+    private var geometryWatch: AutomationScheduledTask?
+    private var geometryNotBefore: Date?
+    private var geometryAttempts: [StableDisplayIdentity: [Date]] = [:]
+    private var pendingGeometry: PendingGeometryChange?
     private var manualTopologyBaseline: Set<String>?
+
+    private struct PendingGeometryChange {
+        let display: EvaluatedDisplayKey
+        let expectedMode: DisplayModeOption?
+        let expectedRotation: Double?
+        let verificationFailure: String
+    }
     private var manualRecoverySelfTopologyChanges: Set<String>?
     private var automaticNotBefore: Date?
 
@@ -448,6 +484,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         manualRecoverySelfTopologyChanges = nil
         currentStatus.pauseReason = nil
         restartColorProtection(after: configuration.automatic.startupStabilizationSeconds)
+        restartGeometryProtection(after: configuration.automatic.startupStabilizationSeconds)
         do {
             let snapshot = try observeAndNormalize()
             currentStatus.inventory = snapshot
@@ -471,13 +508,16 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         pollingTask?.cancel()
         pollingTask = nil
         stopColorProtection()
+        stopGeometryProtection()
     }
 
     func handleWake() {
         lock.lock()
         defer { lock.unlock() }
         colorAttempts.removeAll()
+        geometryAttempts.removeAll()
         scheduleColorCheck(after: max(debounceSeconds, configuration.automatic.wakeStabilizationSeconds))
+        scheduleGeometryCheck(after: max(debounceSeconds, configuration.automatic.wakeStabilizationSeconds))
         guard configuration.automatic.isEnabled else { return }
         scheduleEvaluation(after: configuration.automatic.wakeStabilizationSeconds, trigger: "wake")
     }
@@ -486,6 +526,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         lock.lock()
         defer { lock.unlock() }
         scheduleColorCheck(after: debounceSeconds)
+        scheduleGeometryCheck(after: debounceSeconds)
         handleObservedTrigger(trigger: "display-event", delay: debounceSeconds)
     }
 
@@ -611,6 +652,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         // must never roll back or select another Profile.
         configuration = activatedConfiguration
         restartColorProtection()
+        restartGeometryProtection()
         activeProfile = activatedProfile
         baseDiagnostics.removeAll {
             $0.code == .configurationUnavailable || $0.code == .configurationFallback
@@ -908,7 +950,10 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         }
         let historyChanged = candidate.deviceHistory != configuration.deviceHistory
         configuration = candidate
-        if historyChanged { restartColorProtection() }
+        if historyChanged {
+            restartColorProtection()
+            restartGeometryProtection()
+        }
         self.activeProfile = profile
         currentStatus.activeProfile = profile
         currentStatus.configuration = candidate
@@ -1117,6 +1162,460 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         }
         log("[COLOR] display=\(display.runtimeID) result=unconfirmed")
         throw DisplayColorModeError.unconfirmed
+    }
+
+    private func stopGeometryProtection() {
+        geometryCheck?.cancel()
+        geometryCheck = nil
+        geometryWatch?.cancel()
+        geometryWatch = nil
+        geometryNotBefore = nil
+        pendingGeometry = nil
+    }
+
+    private func restartGeometryProtection(after delay: TimeInterval = 0) {
+        stopGeometryProtection()
+        currentStatus.geometryWarnings.removeAll()
+        guard configuration.deviceHistory.contains(where: { $0.hasGeometryPreference }) else { return }
+        geometryWatch = scheduler.schedule(after: 8, repeating: 8) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            if self.geometryCheck == nil { self.checkProtectedGeometry() }
+        }
+        scheduleGeometryCheck(after: max(delay, debounceSeconds))
+    }
+
+    private func scheduleGeometryCheck(after delay: TimeInterval) {
+        guard geometryWatch != nil else { return }
+        let deadline = max(geometryNotBefore ?? scheduler.now, scheduler.now.addingTimeInterval(delay))
+        geometryNotBefore = deadline
+        geometryCheck?.cancel()
+        geometryCheck = scheduler.schedule(after: deadline.timeIntervalSince(scheduler.now), repeating: nil) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            guard self.geometryNotBefore == deadline else { return }
+            self.geometryCheck = nil
+            self.geometryNotBefore = nil
+            self.checkProtectedGeometry()
+        }
+    }
+
+    private static func rotationMatches(_ lhs: Double, _ rhs: Double) -> Bool {
+        abs(lhs - rhs) < 0.5
+    }
+
+    private func checkProtectedGeometry() {
+        guard settingsIsWritable, runtimeStateIsWritable, !isChangingGeometry else { return }
+        let snapshot: ObservedDisplaySnapshot
+        do {
+            snapshot = try adapter.observe(configuration: configuration, runtimeState: runtimeState)
+        } catch {
+            log("[GEOMETRY] inventory failed: \(error.localizedDescription)")
+            return
+        }
+        let previousWarnings = currentStatus.geometryWarnings
+        let pending = pendingGeometry
+        pendingGeometry = nil
+        var pendingFailed = false
+        var pendingDisplay: EvaluatedDisplayKey?
+        if let pending, let identity = pending.display.stableIdentity {
+            pendingDisplay = pending.display
+            var confirmed = false
+            if let session = try? geometrySession(for: pending.display, in: snapshot) {
+                confirmed = true
+                if let expectedMode = pending.expectedMode, session.geometry.current != expectedMode {
+                    confirmed = false
+                }
+                if let expectedRotation = pending.expectedRotation,
+                   !Self.rotationMatches(session.geometry.rotationDegrees, expectedRotation) {
+                    confirmed = false
+                }
+            }
+            log("[GEOMETRY] display=\(pending.display.runtimeID) protected confirmed=\(confirmed)")
+            if !confirmed {
+                pendingFailed = true
+                currentStatus.geometryWarnings[identity] = pending.verificationFailure
+            }
+        }
+        defer {
+            if pending != nil || previousWarnings != currentStatus.geometryWarnings {
+                currentStatus.inventory = snapshot
+                publishStatus()
+            }
+        }
+        for record in configuration.deviceHistory {
+            guard case .exact(let identity) = record.target, record.hasGeometryPreference else { continue }
+            guard let display = snapshot.displays.first(where: {
+                $0.state.isActive && $0.stableIdentity == identity
+            }), let runtimeID = display.runtimeID else {
+                currentStatus.geometryWarnings[identity] = nil
+                geometryAttempts[identity] = nil
+                continue
+            }
+            let key = EvaluatedDisplayKey(runtimeID: runtimeID, stableIdentity: identity, family: identity.family)
+            if pendingFailed, pendingDisplay == key { continue }
+            guard snapshot.hasUniqueActiveDisplay(key) else {
+                currentStatus.geometryWarnings[identity] = DisplayGeometryError.ambiguous.localizedDescription
+                continue
+            }
+            currentStatus.geometryWarnings[identity] = nil
+            do {
+                let session = try geometrySession(for: key, in: snapshot)
+                let geometry = session.geometry
+                var warning: String?
+
+                if let rotation = record.rotationPreference,
+                   !Self.rotationMatches(geometry.rotationDegrees, rotation) {
+                    if geometry.supportsRotation {
+                        guard canAttemptGeometry(identity) else {
+                            currentStatus.geometryWarnings[identity] = "显示设置反复变化，已暂缓重试。"
+                            continue
+                        }
+                        recordGeometryAttempt(identity)
+                        try session.selectRotation(rotation)
+                        pendingGeometry = PendingGeometryChange(
+                            display: key,
+                            expectedMode: nil,
+                            expectedRotation: rotation,
+                            verificationFailure: "旋转未生效，已保留当前方向。"
+                        )
+                        log("[GEOMETRY] display=\(runtimeID) protected rotation=\(rotation)")
+                        scheduleGeometryCheck(after: 1)
+                        scheduleColorCheck(after: 1)
+                        return
+                    }
+                    warning = "旋转控制不可用，已保留当前方向。"
+                }
+
+                if let targetMode = geometryTargetMode(
+                    for: record,
+                    geometry: geometry,
+                    warning: &warning
+                ), targetMode != geometry.current {
+                    guard canAttemptGeometry(identity) else {
+                        currentStatus.geometryWarnings[identity] = "显示设置反复变化，已暂缓重试。"
+                        continue
+                    }
+                    recordGeometryAttempt(identity)
+                    currentStatus.geometryWarnings[identity] = warning
+                    try session.selectMode(targetMode)
+                    pendingGeometry = PendingGeometryChange(
+                        display: key,
+                        expectedMode: targetMode,
+                        expectedRotation: nil,
+                        verificationFailure: "显示设置未生效，已保留系统输出。"
+                    )
+                    log("[GEOMETRY] display=\(runtimeID) protected mode=\(targetMode.logicalWidth)x\(targetMode.logicalHeight) refresh=\(targetMode.refreshRate)")
+                    scheduleGeometryCheck(after: 1)
+                    scheduleColorCheck(after: 1)
+                    return
+                }
+                currentStatus.geometryWarnings[identity] = warning
+            } catch {
+                currentStatus.geometryWarnings[identity] = error.localizedDescription
+            }
+        }
+    }
+
+    private func appendGeometryWarning(_ message: String, to warning: inout String?) {
+        if let existing = warning {
+            warning = "\(existing) \(message)"
+        } else {
+            warning = message
+        }
+    }
+
+    private func geometryTargetMode(
+        for record: KnownDisplay,
+        geometry: DisplayGeometry,
+        warning: inout String?
+    ) -> DisplayModeOption? {
+        let current = geometry.current
+        if let modePreference = record.displayModePreference {
+            var candidates = geometry.modes.filter { modePreference.matches($0) }
+            let quarterTurn = record.rotationPreference.map {
+                let normalized = abs($0.truncatingRemainder(dividingBy: 180))
+                return abs(normalized - 90) < 0.5
+            } ?? false
+            if candidates.isEmpty, quarterTurn {
+                let rotated = modePreference.rotated
+                candidates = geometry.modes.filter { rotated.matches($0) }
+            }
+            guard !candidates.isEmpty else {
+                appendGeometryWarning("首选显示模式不可用，已保留当前模式。", to: &warning)
+                return nil
+            }
+            if let refresh = record.refreshRatePreference {
+                if let exact = candidates.first(where: { $0.refreshMatches(refresh) }) {
+                    return exact
+                }
+                appendGeometryWarning("首选刷新率不可用，已保留当前刷新率。", to: &warning)
+                guard !modePreference.matches(current) else { return nil }
+                return candidates.first(where: { $0.refreshMatches(current.refreshRate) }) ?? candidates.first
+            }
+            guard !modePreference.matches(current) else { return nil }
+            return candidates.first(where: { $0.refreshMatches(current.refreshRate) }) ?? candidates.first
+        }
+        if let refresh = record.refreshRatePreference {
+            let candidates = geometry.modes.filter { current.preference.matches($0) }
+            if let exact = candidates.first(where: { $0.refreshMatches(refresh) }) {
+                return exact
+            }
+            appendGeometryWarning("首选刷新率不可用，已保留当前刷新率。", to: &warning)
+        }
+        return nil
+    }
+
+    private func canAttemptGeometry(_ identity: StableDisplayIdentity) -> Bool {
+        let now = scheduler.now
+        let recent = geometryAttempts[identity, default: []].filter {
+            now.timeIntervalSince($0) < suppressionSeconds
+        }
+        return recent.count < maximumActionAttempts
+    }
+
+    private func recordGeometryAttempt(_ identity: StableDisplayIdentity) {
+        let now = scheduler.now
+        let recent = geometryAttempts[identity, default: []].filter {
+            now.timeIntervalSince($0) < suppressionSeconds
+        }
+        geometryAttempts[identity] = recent + [now]
+    }
+
+    func displayGeometry(for display: EvaluatedDisplayKey) throws -> DisplayGeometry {
+        lock.lock()
+        defer { lock.unlock() }
+        return try geometrySession(for: display, in: currentStatus.inventory).geometry
+    }
+
+    private func geometrySession(
+        for key: EvaluatedDisplayKey,
+        in snapshot: ObservedDisplaySnapshot
+    ) throws -> DisplayGeometrySession {
+        guard key.runtimeID != 0, key.family.isValid, !key.family.isVirtual,
+              snapshot.displays.contains(where: {
+                  $0.state.isActive && $0.runtimeID == key.runtimeID && $0.family == key.family
+                      && $0.stableIdentity == key.stableIdentity
+              }) else { throw DisplayGeometryError.stale }
+        guard let provider = adapter as? DisplayModeProviding else { throw DisplayGeometryError.unavailable }
+        return try provider.displayModeSession(for: key.runtimeID)
+    }
+
+    private func submitDisplayMode(_ mode: DisplayModeOption, for key: EvaluatedDisplayKey) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isChangingGeometry, pendingGeometry == nil else { throw DisplayGeometryError.busy }
+        let before = try observeAndNormalize()
+        if let modePreference = currentStatus.displayModePreference(for: key), !modePreference.matches(mode) {
+            throw DisplayGeometryError.modeLocked
+        }
+        if let refreshPreference = currentStatus.refreshRatePreference(for: key),
+           !mode.refreshMatches(refreshPreference) {
+            throw DisplayGeometryError.refreshRateLocked
+        }
+        let session = try geometrySession(for: key, in: before)
+        guard session.geometry.modes.contains(mode) else { throw DisplayGeometryError.stale }
+        guard session.geometry.current != mode else { return false }
+        try session.selectMode(mode)
+        isChangingGeometry = true
+        if currentStatus.pauseReason != .explicit {
+            currentStatus.pauseReason = .manualDisplayAction
+            manualTopologyBaseline = onlineTopology(in: before)
+            manualRecoverySelfTopologyChanges = nil
+        }
+        log("[GEOMETRY] display=\(key.runtimeID) requested mode=\(mode.logicalWidth)x\(mode.logicalHeight) refresh=\(mode.refreshRate)")
+        return true
+    }
+
+    private func submitRotation(_ degrees: Double, for key: EvaluatedDisplayKey) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isChangingGeometry, pendingGeometry == nil else { throw DisplayGeometryError.busy }
+        guard [0.0, 90.0, 180.0, 270.0].contains(degrees) else { throw DisplayGeometryError.stale }
+        let before = try observeAndNormalize()
+        guard currentStatus.rotationPreference(for: key) == nil else { throw DisplayGeometryError.rotationLocked }
+        let session = try geometrySession(for: key, in: before)
+        guard session.geometry.supportsRotation else { throw DisplayGeometryError.rotationUnavailable }
+        guard !Self.rotationMatches(session.geometry.rotationDegrees, degrees) else { return false }
+        try session.selectRotation(degrees)
+        isChangingGeometry = true
+        if currentStatus.pauseReason != .explicit {
+            currentStatus.pauseReason = .manualDisplayAction
+            manualTopologyBaseline = onlineTopology(in: before)
+            manualRecoverySelfTopologyChanges = nil
+        }
+        log("[GEOMETRY] display=\(key.runtimeID) requested rotation=\(degrees)")
+        return true
+    }
+
+    private func finishManualGeometryChange() {
+        lock.lock()
+        defer { lock.unlock() }
+        isChangingGeometry = false
+        scheduleGeometryCheck(after: debounceSeconds)
+        scheduleColorCheck(after: debounceSeconds)
+    }
+
+    @MainActor
+    func setDisplayMode(_ mode: DisplayModeOption, for display: EvaluatedDisplayKey) async throws {
+        guard try submitDisplayMode(mode, for: display) else { return }
+        defer { finishManualGeometryChange() }
+        for delay in [100, 300, 600] {
+            try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+            if let status = try? refresh(),
+               let session = try? geometrySession(for: display, in: status.inventory),
+               session.geometry.current == mode {
+                log("[GEOMETRY] display=\(display.runtimeID) confirmed mode=\(mode.logicalWidth)x\(mode.logicalHeight) refresh=\(mode.refreshRate)")
+                return
+            }
+        }
+        log("[GEOMETRY] display=\(display.runtimeID) result=unconfirmed mode")
+        throw DisplayGeometryError.unconfirmed
+    }
+
+    private func prepareRefreshTarget(
+        _ refreshRate: Double,
+        for display: EvaluatedDisplayKey
+    ) throws -> DisplayModeOption {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isChangingGeometry, pendingGeometry == nil else { throw DisplayGeometryError.busy }
+        guard currentStatus.refreshRatePreference(for: display) == nil else {
+            throw DisplayGeometryError.refreshRateLocked
+        }
+        let before = try observeAndNormalize()
+        let geometry = try geometrySession(for: display, in: before).geometry
+        let current = geometry.current
+        if let modePreference = currentStatus.displayModePreference(for: display),
+           !modePreference.matches(current) {
+            throw DisplayGeometryError.modeLocked
+        }
+        let candidates = geometry.modes.filter { current.preference.matches($0) }
+        guard let target = candidates.first(where: { $0.refreshMatches(refreshRate) }) else {
+            throw DisplayGeometryError.stale
+        }
+        return target
+    }
+
+    @MainActor
+    func setRefreshRate(_ refreshRate: Double, for display: EvaluatedDisplayKey) async throws {
+        guard refreshRate.isFinite, refreshRate > 0, refreshRate <= 1000 else {
+            throw DisplayGeometryError.stale
+        }
+        let target = try prepareRefreshTarget(refreshRate, for: display)
+        guard try submitDisplayMode(target, for: display) else { return }
+        defer { finishManualGeometryChange() }
+        for delay in [100, 300, 600] {
+            try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+            if let status = try? refresh(),
+               let session = try? geometrySession(for: display, in: status.inventory),
+               session.geometry.current == target {
+                log("[GEOMETRY] display=\(display.runtimeID) confirmed refresh=\(target.refreshRate)")
+                return
+            }
+        }
+        log("[GEOMETRY] display=\(display.runtimeID) result=unconfirmed refresh")
+        throw DisplayGeometryError.unconfirmed
+    }
+
+    @MainActor
+    func setRotation(_ degrees: Double, for display: EvaluatedDisplayKey) async throws {
+        guard try submitRotation(degrees, for: display) else { return }
+        defer { finishManualGeometryChange() }
+        for delay in [100, 300, 600] {
+            try await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000)
+            if let status = try? refresh(),
+               let session = try? geometrySession(for: display, in: status.inventory),
+               Self.rotationMatches(session.geometry.rotationDegrees, degrees) {
+                log("[GEOMETRY] display=\(display.runtimeID) confirmed rotation=\(degrees)")
+                return
+            }
+        }
+        log("[GEOMETRY] display=\(display.runtimeID) result=unconfirmed rotation")
+        throw DisplayGeometryError.unconfirmed
+    }
+
+    private func geometryHistoryIndex(for identity: StableDisplayIdentity) -> Int? {
+        configuration.deviceHistory.firstIndex(where: { $0.target == .exact(identity) })
+    }
+
+    private func requireGeometryIdentity(_ display: EvaluatedDisplayKey) throws -> StableDisplayIdentity {
+        guard let identity = display.stableIdentity, identity.isReliable,
+              identity.family == display.family, !identity.family.isVirtual else {
+            throw DisplayGeometryError.ambiguous
+        }
+        return identity
+    }
+
+    func setDisplayModePreference(_ preference: DisplayModePreference?, for display: EvaluatedDisplayKey) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let identity = try requireGeometryIdentity(display)
+        let snapshot = try observeAndNormalize()
+        guard let index = geometryHistoryIndex(for: identity), settingsIsWritable else {
+            throw ConfigurationStoreError.configurationMissing
+        }
+        if let preference {
+            guard snapshot.hasUniqueActiveDisplay(display) else { throw DisplayGeometryError.ambiguous }
+            let session = try geometrySession(for: display, in: snapshot)
+            let expected = configuration.deviceHistory[index].displayModePreference ?? session.geometry.current.preference
+            guard preference == expected else { throw DisplayGeometryError.stale }
+        }
+        var candidate = configuration
+        candidate.deviceHistory[index].displayModePreference = preference
+        try updateConfiguration(candidate, applyImmediately: false)
+        geometryAttempts[identity] = nil
+    }
+
+    func setRefreshRatePreference(_ preference: Double?, for display: EvaluatedDisplayKey) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let identity = try requireGeometryIdentity(display)
+        let snapshot = try observeAndNormalize()
+        guard let index = geometryHistoryIndex(for: identity), settingsIsWritable else {
+            throw ConfigurationStoreError.configurationMissing
+        }
+        if let preference {
+            guard preference.isFinite, preference > 0, preference <= 1000 else {
+                throw DisplayGeometryError.stale
+            }
+            guard snapshot.hasUniqueActiveDisplay(display) else { throw DisplayGeometryError.ambiguous }
+            let session = try geometrySession(for: display, in: snapshot)
+            guard session.geometry.current.refreshMatches(preference) else {
+                throw DisplayGeometryError.stale
+            }
+        }
+        var candidate = configuration
+        candidate.deviceHistory[index].refreshRatePreference = preference
+        try updateConfiguration(candidate, applyImmediately: false)
+        geometryAttempts[identity] = nil
+    }
+
+    func setRotationPreference(_ preference: Double?, for display: EvaluatedDisplayKey) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        let identity = try requireGeometryIdentity(display)
+        let snapshot = try observeAndNormalize()
+        guard let index = geometryHistoryIndex(for: identity), settingsIsWritable else {
+            throw ConfigurationStoreError.configurationMissing
+        }
+        if let preference {
+            guard preference.isFinite, [0.0, 90.0, 180.0, 270.0].contains(preference) else {
+                throw DisplayGeometryError.stale
+            }
+            guard snapshot.hasUniqueActiveDisplay(display) else { throw DisplayGeometryError.ambiguous }
+            let session = try geometrySession(for: display, in: snapshot)
+            guard session.geometry.supportsRotation else { throw DisplayGeometryError.rotationUnavailable }
+            guard Self.rotationMatches(session.geometry.rotationDegrees, preference) else {
+                throw DisplayGeometryError.stale
+            }
+        }
+        var candidate = configuration
+        candidate.deviceHistory[index].rotationPreference = preference
+        try updateConfiguration(candidate, applyImmediately: false)
+        geometryAttempts[identity] = nil
     }
 
     @discardableResult

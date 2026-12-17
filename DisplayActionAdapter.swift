@@ -218,6 +218,199 @@ private extension NSObject {
     }
 }
 
+struct DisplayGeometry: Equatable {
+    let current: DisplayModeOption
+    let modes: [DisplayModeOption]
+    let rotationDegrees: Double
+    let supportsRotation: Bool
+
+    init(
+        current: DisplayModeOption,
+        modes: [DisplayModeOption],
+        rotationDegrees: Double,
+        supportsRotation: Bool
+    ) {
+        self.current = current
+        var seen = Set<DisplayModeOption>()
+        var unique = modes.filter { seen.insert($0).inserted }
+        if !seen.contains(current) { unique.insert(current, at: 0) }
+        self.modes = unique
+        self.rotationDegrees = rotationDegrees
+        self.supportsRotation = supportsRotation
+    }
+
+    var resolutionOptions: [DisplayModePreference] {
+        var seen = Set<DisplayModePreference>()
+        var result: [DisplayModePreference] = []
+        for option in modes {
+            let preference = option.preference
+            if seen.insert(preference).inserted { result.append(preference) }
+        }
+        return result
+    }
+
+    func refreshRateOptions(for preference: DisplayModePreference) -> [Double] {
+        var seen = Set<Int>()
+        var result: [Double] = []
+        for option in modes where preference.matches(option) {
+            if seen.insert(option.refreshMilliHz).inserted { result.append(option.refreshRate) }
+        }
+        return result.sorted(by: >)
+    }
+
+    func mode(
+        for preference: DisplayModePreference,
+        refreshRate: Double? = nil,
+        preferredRefreshRate: Double? = nil
+    ) -> DisplayModeOption? {
+        let candidates = modes.filter { preference.matches($0) }
+        if let refreshRate, let exact = candidates.first(where: { $0.refreshMatches(refreshRate) }) {
+            return exact
+        }
+        if let preferredRefreshRate,
+           let preferred = candidates.first(where: { $0.refreshMatches(preferredRefreshRate) }) {
+            return preferred
+        }
+        return candidates.first
+    }
+}
+
+enum DisplayGeometryError: LocalizedError {
+    case unavailable
+    case stale
+    case busy
+    case unconfirmed
+    case modeLocked
+    case refreshRateLocked
+    case rotationLocked
+    case ambiguous
+    case rotationUnavailable
+    case configurationFailed(Int32)
+    case rotationFailed(Int32)
+
+    var errorDescription: String? {
+        switch self {
+        case .unavailable:
+            return "macOS 未提供可用的显示模式控制。"
+        case .stale:
+            return "显示器、可用模式或旋转方向已变化，请刷新后重新选择。"
+        case .busy:
+            return "正在确认上一次显示设置变更，请稍后再试。"
+        case .unconfirmed:
+            return "未能确认显示模式、刷新率或旋转已生效，请检查当前显示器状态。"
+        case .modeLocked:
+            return "请先取消显示模式锁定，再选择其他分辨率。"
+        case .refreshRateLocked:
+            return "请先取消刷新率锁定，再选择其他刷新率。"
+        case .rotationLocked:
+            return "请先取消旋转锁定，再选择其他旋转方向。"
+        case .ambiguous:
+            return "无法唯一识别这台显示器，不能自动恢复显示模式、刷新率或旋转。"
+        case .rotationUnavailable:
+            return "此 macOS 版本未提供可用的旋转控制。"
+        case .configurationFailed(let code):
+            return "显示模式变更失败（CoreGraphics 错误 \(code)）。"
+        case .rotationFailed(let code):
+            return "旋转变更失败（SkyLight 错误 \(code)）。"
+        }
+    }
+}
+
+struct DisplayGeometrySession {
+    let geometry: DisplayGeometry
+    let selectMode: (DisplayModeOption) throws -> Void
+    let selectRotation: (Double) throws -> Void
+}
+
+protocol DisplayModeProviding {
+    func displayModeSession(for runtimeID: UInt32) throws -> DisplayGeometrySession
+}
+
+private typealias SLSSetDisplayRotationFunction = @convention(c) (CGDirectDisplayID, Int32) -> Int32
+
+private let slsSetDisplayRotation: SLSSetDisplayRotationFunction? = {
+    guard let framework = dlopen(
+        "/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight",
+        RTLD_LAZY
+    ), let symbol = dlsym(framework, "SLSSetDisplayRotation") else { return nil }
+    return unsafeBitCast(symbol, to: SLSSetDisplayRotationFunction.self)
+}()
+
+extension CoreGraphicsDisplayAdapter: DisplayModeProviding {
+    func displayModeSession(for runtimeID: UInt32) throws -> DisplayGeometrySession {
+        let displayID = CGDirectDisplayID(runtimeID)
+        guard let currentObject = CGDisplayCopyDisplayMode(displayID),
+              let current = Self.modeOption(currentObject) else {
+            throw DisplayGeometryError.unavailable
+        }
+        // On external displays macOS normally returns only the 1x modes. Asking
+        // WindowServer for duplicate low-resolution variants exposes the HiDPI
+        // modes (including the current 2x mode), so the picker can offer more
+        // than the single mode active at enumeration time.
+        let modeOptions: CFDictionary = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        let rawModes = (CGDisplayCopyAllDisplayModes(displayID, modeOptions) as? [CGDisplayMode]) ?? []
+        var objects: [DisplayModeOption: CGDisplayMode] = [:]
+        var options: [DisplayModeOption] = []
+        for object in rawModes where object.isUsableForDesktopGUI() {
+            guard let option = Self.modeOption(object), objects[option] == nil else { continue }
+            objects[option] = object
+            options.append(option)
+        }
+        if objects[current] == nil {
+            objects[current] = currentObject
+            options.insert(current, at: 0)
+        }
+        let geometry = DisplayGeometry(
+            current: current,
+            modes: options,
+            rotationDegrees: CGDisplayRotation(displayID),
+            supportsRotation: slsSetDisplayRotation != nil
+        )
+        return DisplayGeometrySession(
+            geometry: geometry,
+            selectMode: { option in
+                guard let object = objects[option] else { throw DisplayGeometryError.stale }
+                var configuration: CGDisplayConfigRef?
+                let started = CGBeginDisplayConfiguration(&configuration)
+                guard started == .success, let configuration else {
+                    throw DisplayGeometryError.configurationFailed(started.rawValue)
+                }
+                let configured = CGConfigureDisplayWithDisplayMode(configuration, displayID, object, nil)
+                guard configured == .success else {
+                    CGCancelDisplayConfiguration(configuration)
+                    throw DisplayGeometryError.configurationFailed(configured.rawValue)
+                }
+                let completed = CGCompleteDisplayConfiguration(configuration, .permanently)
+                guard completed == .success else {
+                    throw DisplayGeometryError.configurationFailed(completed.rawValue)
+                }
+            },
+            selectRotation: { degrees in
+                guard let rotate = slsSetDisplayRotation else { throw DisplayGeometryError.rotationUnavailable }
+                let status = rotate(displayID, Int32(degrees.rounded()))
+                guard status == 0 else { throw DisplayGeometryError.rotationFailed(status) }
+            }
+        )
+    }
+
+    private static func modeOption(_ object: CGDisplayMode) -> DisplayModeOption? {
+        let logicalWidth = object.width
+        let logicalHeight = object.height
+        let pixelWidth = object.pixelWidth
+        let pixelHeight = object.pixelHeight
+        guard logicalWidth > 0, logicalHeight > 0, pixelWidth > 0, pixelHeight > 0 else { return nil }
+        let rate = object.refreshRate
+        let milliHz = rate.isFinite && rate >= 0 ? Int((rate * 1000).rounded()) : 0
+        return DisplayModeOption(
+            logicalWidth: logicalWidth,
+            logicalHeight: logicalHeight,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
+            refreshMilliHz: max(0, milliHz)
+        )
+    }
+}
+
 private typealias CGSConfigureDisplayEnabledFunction = @convention(c) (
     CGDisplayConfigRef,
     CGDirectDisplayID,

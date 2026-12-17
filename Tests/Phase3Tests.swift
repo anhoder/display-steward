@@ -311,6 +311,69 @@ private final class FakeRuntime: DisplayManagingRuntime {
         signals[display.runtimeID] = DisplayColorModes(current: mode, available: modes.options)
     }
 
+    var geometries: [UInt32: DisplayGeometry] = [:]
+    func displayGeometry(for display: EvaluatedDisplayKey) throws -> DisplayGeometry {
+        guard let geometry = geometries[display.runtimeID] else { throw DisplayGeometryError.unavailable }
+        return geometry
+    }
+    @MainActor func setDisplayMode(_ mode: DisplayModeOption, for display: EvaluatedDisplayKey) async throws {
+        let geometry = try displayGeometry(for: display)
+        guard geometry.modes.contains(mode) else { throw DisplayGeometryError.stale }
+        geometries[display.runtimeID] = DisplayGeometry(
+            current: mode,
+            modes: geometry.modes,
+            rotationDegrees: geometry.rotationDegrees,
+            supportsRotation: geometry.supportsRotation
+        )
+        current.pauseReason = .manualDisplayAction
+    }
+    @MainActor func setRefreshRate(_ refreshRate: Double, for display: EvaluatedDisplayKey) async throws {
+        let geometry = try displayGeometry(for: display)
+        let candidates = geometry.modes.filter { geometry.current.preference.matches($0) }
+        guard let target = candidates.first(where: { $0.refreshMatches(refreshRate) }) else {
+            throw DisplayGeometryError.stale
+        }
+        geometries[display.runtimeID] = DisplayGeometry(
+            current: target,
+            modes: geometry.modes,
+            rotationDegrees: geometry.rotationDegrees,
+            supportsRotation: geometry.supportsRotation
+        )
+        current.pauseReason = .manualDisplayAction
+    }
+    @MainActor func setRotation(_ degrees: Double, for display: EvaluatedDisplayKey) async throws {
+        let geometry = try displayGeometry(for: display)
+        guard geometry.supportsRotation else { throw DisplayGeometryError.rotationUnavailable }
+        geometries[display.runtimeID] = DisplayGeometry(
+            current: geometry.current,
+            modes: geometry.modes,
+            rotationDegrees: degrees,
+            supportsRotation: geometry.supportsRotation
+        )
+        current.pauseReason = .manualDisplayAction
+    }
+    func setDisplayModePreference(_ preference: DisplayModePreference?, for display: EvaluatedDisplayKey) throws {
+        guard let identity = display.stableIdentity,
+              let index = current.configuration.deviceHistory.firstIndex(where: { $0.target == .exact(identity) }) else {
+            throw DisplayGeometryError.ambiguous
+        }
+        current.configuration.deviceHistory[index].displayModePreference = preference
+    }
+    func setRefreshRatePreference(_ preference: Double?, for display: EvaluatedDisplayKey) throws {
+        guard let identity = display.stableIdentity,
+              let index = current.configuration.deviceHistory.firstIndex(where: { $0.target == .exact(identity) }) else {
+            throw DisplayGeometryError.ambiguous
+        }
+        current.configuration.deviceHistory[index].refreshRatePreference = preference
+    }
+    func setRotationPreference(_ preference: Double?, for display: EvaluatedDisplayKey) throws {
+        guard let identity = display.stableIdentity,
+              let index = current.configuration.deviceHistory.firstIndex(where: { $0.target == .exact(identity) }) else {
+            throw DisplayGeometryError.ambiguous
+        }
+        current.configuration.deviceHistory[index].rotationPreference = preference
+    }
+
     func performManualAction(runtimeID: UInt32, action: DisplayAction) throws -> AutomationRuntimeStatus {
         manualCalls.append((runtimeID, action))
         current.pauseReason = .manualDisplayAction
@@ -511,6 +574,98 @@ runner.run("color controls distinguish full RGB and subsampled YCbCr and refresh
     menu.menuNeedsUpdate(menu)
     try click("锁定当前色彩模式")
     try equal(runtime.status.colorPreference(for: target), nil, "cannot unlock when SPI becomes unavailable")
+}
+
+runner.run("display geometry menus switch mode refresh rotation and toggle locks") {
+    _ = NSApplication.shared
+    let runtime = FakeRuntime(displays: [display(3, externalIdentity, builtIn: false, state: .active, name: "G27H7Pro")])
+    guard let target = PresentationText.displayRows(status: runtime.status).first?.geometryTarget else {
+        throw Failure(description: "active display has no geometry target")
+    }
+    func option(_ w: Int, _ h: Int, pixelW: Int? = nil, pixelH: Int? = nil, hz: Double) -> DisplayModeOption {
+        DisplayModeOption(
+            logicalWidth: w,
+            logicalHeight: h,
+            pixelWidth: pixelW ?? w,
+            pixelHeight: pixelH ?? h,
+            refreshMilliHz: Int((hz * 1000).rounded())
+        )
+    }
+    let uhd60 = option(3840, 2160, hz: 60)
+    let uhd120 = option(3840, 2160, hz: 120)
+    let fhd60 = option(1920, 1080, hz: 60)
+    let fhd120 = option(1920, 1080, hz: 120)
+    let hidpi = option(1920, 1080, pixelW: 3840, pixelH: 2160, hz: 60)
+    let hidpi1440 = option(2560, 1440, pixelW: 5120, pixelH: 2880, hz: 60)
+    runtime.geometries[3] = DisplayGeometry(
+        current: uhd60,
+        modes: [uhd60, uhd120, fhd60, fhd120, hidpi, hidpi1440],
+        rotationDegrees: 0,
+        supportsRotation: true
+    )
+
+    func attach(_ kind: DisplayGeometryMenu.Kind) -> DisplayGeometryMenu {
+        let menu = DisplayGeometryMenu(runtime: runtime, display: target, kind: kind)
+        let parent = NSMenu()
+        parent.addItem(withTitle: kind.title, action: nil, keyEquivalent: "").submenu = menu
+        parent.update()
+        return menu
+    }
+    func click(_ menu: NSMenu, _ title: String) throws {
+        let index = menu.indexOfItem(withTitle: title)
+        guard index >= 0, menu.items[index].isEnabled else {
+            throw Failure(description: "missing enabled item: \(title)")
+        }
+        menu.performActionForItem(at: index)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+
+    let modeMenu = attach(.displayMode)
+    try equal(modeMenu.items.filter { $0.title == "3840×2160" }.count, 1, "resolution choices duplicated refresh rates")
+    try expect(modeMenu.items.contains { $0.title == "1920×1080 · HiDPI" }, "HiDPI resolution was not identifiable")
+    try expect(modeMenu.items.contains { $0.title == "2560×1440 · HiDPI" }, "second HiDPI resolution was dropped")
+    try click(modeMenu, "1920×1080")
+    try equal(runtime.geometries[3]?.current, fhd60, "mode menu did not switch resolution")
+
+    let refreshMenu = attach(.refreshRate)
+    try expect(refreshMenu.items.map(\.title).contains("120 Hz"), "refresh choices missing")
+    try click(refreshMenu, "120 Hz")
+    try equal(runtime.geometries[3]?.current, fhd120, "refresh menu did not choose the matching mode")
+
+    let rotationMenu = attach(.rotation)
+    try click(rotationMenu, "90°")
+    try equal(runtime.geometries[3]?.rotationDegrees, 90, "rotation menu did not rotate")
+
+    let modeLockMenu = attach(.displayMode)
+    try click(modeLockMenu, "锁定当前显示模式")
+    try equal(runtime.status.displayModePreference(for: target), fhd60.preference, "mode lock did not store the current resolution")
+    modeLockMenu.performActionForItem(at: modeLockMenu.indexOfItem(withTitle: "锁定当前显示模式"))
+    try equal(runtime.status.displayModePreference(for: target), nil, "mode lock did not unlock")
+
+    let refreshLockMenu = attach(.refreshRate)
+    try click(refreshLockMenu, "锁定当前刷新率")
+    try equal(runtime.status.refreshRatePreference(for: target), 120, "refresh lock did not store the current rate")
+    refreshLockMenu.performActionForItem(at: refreshLockMenu.indexOfItem(withTitle: "锁定当前刷新率"))
+    try equal(runtime.status.refreshRatePreference(for: target), nil, "refresh lock did not unlock")
+
+    let rotationLockMenu = attach(.rotation)
+    try click(rotationLockMenu, "锁定当前旋转")
+    try equal(runtime.status.rotationPreference(for: target), 90, "rotation lock did not store the current angle")
+    rotationLockMenu.performActionForItem(at: rotationLockMenu.indexOfItem(withTitle: "锁定当前旋转"))
+    try equal(runtime.status.rotationPreference(for: target), nil, "rotation lock did not unlock")
+
+    let settings = SettingsWindowController(
+        runtime: runtime,
+        shortcutProvider: { KeyShortcut(keyCode: 46, modifiers: 0x1900) },
+        shortcutSetter: { _ in true },
+        shortcutResetter: { true },
+        onLastActiveSafetyBlock: {}
+    )
+    settings.showDetail(.displays)
+    let labels = Set(allSubviews(of: settings.displaysController.view).compactMap { ($0 as? NSTextField)?.stringValue })
+    try expect(labels.contains("模式") && labels.contains("刷新率") && labels.contains("旋转"), "display details omitted geometry controls")
+    let geometryPickers = allSubviews(of: settings.displaysController.view).filter { $0 is NSPopUpButton }
+    try expect(geometryPickers.count >= 4, "display details omitted geometry pickers")
 }
 
 runner.run("settings window unifies summary, rules, and displays") {

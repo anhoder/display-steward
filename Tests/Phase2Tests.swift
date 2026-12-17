@@ -48,6 +48,20 @@ private func makeRule(
     DisplayRule(id: UUID(), name: name, isEnabled: true, priority: 100, conditions: conditions, actions: actions)
 }
 
+private func modeOption(
+    _ logicalWidth: Int, _ logicalHeight: Int,
+    pixelWidth: Int? = nil, pixelHeight: Int? = nil,
+    hz: Double
+) -> DisplayModeOption {
+    DisplayModeOption(
+        logicalWidth: logicalWidth,
+        logicalHeight: logicalHeight,
+        pixelWidth: pixelWidth ?? logicalWidth,
+        pixelHeight: pixelHeight ?? logicalHeight,
+        refreshMilliHz: Int((hz * 1000).rounded())
+    )
+}
+
 private func config(
     _ rules: [DisplayRule], automatic: Bool = true, stabilization: TimeInterval = 0
 ) -> AppConfiguration {
@@ -103,10 +117,15 @@ private final class Clock: AutomationScheduling {
     }
 }
 
-private final class FakeAdapter: DisplayRuntimeAdapting, DisplayColorModeProviding {
+private final class FakeAdapter: DisplayRuntimeAdapting, DisplayColorModeProviding, DisplayModeProviding {
     var signals: [UInt32: DisplayColorModes] = [:]
     var submittedModes: [DisplayColorMode] = []
     var acceptMode = true
+    var geometries: [UInt32: DisplayGeometry] = [:]
+    var submittedDisplayModes: [UInt32] = []
+    var submittedRotations: [UInt32] = []
+    var acceptGeometryMode = true
+    var acceptGeometryRotation = true
 
     func colorModeSession(for runtimeID: UInt32) throws -> DisplayColorModeSession {
         guard let modes = signals[runtimeID] else { throw DisplayColorModeError.unavailable }
@@ -116,6 +135,35 @@ private final class FakeAdapter: DisplayRuntimeAdapting, DisplayColorModeProvidi
                 self.signals[runtimeID] = DisplayColorModes(current: mode, available: modes.options)
             }
         }
+    }
+
+    func displayModeSession(for runtimeID: UInt32) throws -> DisplayGeometrySession {
+        guard let geometry = geometries[runtimeID] else { throw DisplayGeometryError.unavailable }
+        return DisplayGeometrySession(
+            geometry: geometry,
+            selectMode: { option in
+                self.submittedDisplayModes.append(runtimeID)
+                if self.acceptGeometryMode {
+                    self.geometries[runtimeID] = DisplayGeometry(
+                        current: option,
+                        modes: geometry.modes,
+                        rotationDegrees: geometry.rotationDegrees,
+                        supportsRotation: geometry.supportsRotation
+                    )
+                }
+            },
+            selectRotation: { degrees in
+                self.submittedRotations.append(runtimeID)
+                if self.acceptGeometryRotation {
+                    self.geometries[runtimeID] = DisplayGeometry(
+                        current: geometry.current,
+                        modes: geometry.modes,
+                        rotationDegrees: degrees,
+                        supportsRotation: geometry.supportsRotation
+                    )
+                }
+            }
+        )
     }
 
     var templates: [UInt32: ObservedDisplay]
@@ -405,6 +453,103 @@ private func fixture(
     try equal(try f.coordinator.colorModes(for: key).current, yuv, "ignored request overwrote observed signal")
 }
 
+@MainActor private func testGeometryChanges() async throws {
+    let f = try fixture(config([]), [display(3, external1, externalFamily)])
+    defer { try? FileManager.default.removeItem(at: f.root) }
+    let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+    let uhd60 = modeOption(3840, 2160, hz: 60)
+    let uhd120 = modeOption(3840, 2160, hz: 120)
+    let fhd60 = modeOption(1920, 1080, hz: 60)
+    let hidpi = modeOption(1920, 1080, pixelWidth: 3840, pixelHeight: 2160, hz: 60)
+    let hidpi1440 = modeOption(2560, 1440, pixelWidth: 5120, pixelHeight: 2880, hz: 60)
+    let geometry = DisplayGeometry(
+        current: uhd60,
+        modes: [uhd60, uhd120, fhd60, hidpi, hidpi1440],
+        rotationDegrees: 0,
+        supportsRotation: true
+    )
+    f.adapter.geometries[3] = geometry
+    f.coordinator.start()
+
+    let listed = try f.coordinator.displayGeometry(for: key)
+    try equal(listed.resolutionOptions, [uhd60.preference, fhd60.preference, hidpi.preference, hidpi1440.preference], "resolution choices were not deduplicated")
+    try equal(listed.refreshRateOptions(for: uhd60.preference), [120, 60], "refresh choices did not match the current resolution")
+    try equal(listed.mode(for: fhd60.preference, preferredRefreshRate: 60), fhd60, "mode selection lost the preferred refresh rate")
+    try equal(listed.mode(for: hidpi.preference, preferredRefreshRate: 60), hidpi, "HiDPI mode was confused with the 1x mode of the same logical size")
+    try equal(listed.mode(for: hidpi1440.preference, preferredRefreshRate: 60), hidpi1440, "additional HiDPI mode was dropped")
+
+    try await f.coordinator.setDisplayMode(uhd120, for: key)
+    try equal(f.adapter.geometries[3]?.current, uhd120, "new display mode was not read back")
+    try equal(f.coordinator.status.pauseReason, .manualDisplayAction, "manual display mode change did not pause rules")
+    try await f.coordinator.setRefreshRate(60, for: key)
+    try equal(f.adapter.geometries[3]?.current, uhd60, "refresh rate change selected the wrong mode")
+    try await f.coordinator.setRotation(90, for: key)
+    try equal(f.adapter.geometries[3]?.rotationDegrees, 90, "new rotation was not read back")
+
+    try f.coordinator.setDisplayModePreference(uhd60.preference, for: key)
+    do {
+        try await f.coordinator.setDisplayMode(fhd60, for: key)
+        throw Failure(description: "locked display mode was changed")
+    } catch DisplayGeometryError.modeLocked {}
+    try await f.coordinator.setRefreshRate(120, for: key)
+    try equal(f.adapter.geometries[3]?.current, uhd120, "refresh change should remain allowed while only resolution is locked")
+    try f.coordinator.setDisplayModePreference(nil, for: key)
+    do {
+        try f.coordinator.setDisplayModePreference(fhd60.preference, for: key)
+        throw Failure(description: "stale mode preference was locked")
+    } catch DisplayGeometryError.stale {}
+
+    try f.coordinator.setRefreshRatePreference(120, for: key)
+    do {
+        try await f.coordinator.setRefreshRate(60, for: key)
+        throw Failure(description: "locked refresh rate was changed")
+    } catch DisplayGeometryError.refreshRateLocked {}
+    try f.coordinator.setRefreshRatePreference(nil, for: key)
+    do {
+        try f.coordinator.setRefreshRatePreference(60, for: key)
+        throw Failure(description: "stale refresh preference was locked")
+    } catch DisplayGeometryError.stale {}
+
+    try f.coordinator.setRotationPreference(90, for: key)
+    do {
+        try await f.coordinator.setRotation(0, for: key)
+        throw Failure(description: "locked rotation was changed")
+    } catch DisplayGeometryError.rotationLocked {}
+    try f.coordinator.setRotationPreference(nil, for: key)
+    do {
+        try f.coordinator.setRotationPreference(0, for: key)
+        throw Failure(description: "stale rotation preference was locked")
+    } catch DisplayGeometryError.stale {}
+
+    f.adapter.geometries[3] = DisplayGeometry(
+        current: uhd120,
+        modes: geometry.modes,
+        rotationDegrees: 90,
+        supportsRotation: false
+    )
+    do {
+        try await f.coordinator.setRotation(0, for: key)
+        throw Failure(description: "rotation succeeded without runtime support")
+    } catch DisplayGeometryError.rotationUnavailable {}
+
+    f.adapter.add(display(3, external2, externalFamily))
+    do {
+        try await f.coordinator.setDisplayMode(uhd60, for: key)
+        throw Failure(description: "recycled runtime ID targeted another display")
+    } catch DisplayGeometryError.stale {}
+    f.adapter.add(display(3, external1, externalFamily))
+
+    let beforeRejected = f.adapter.submittedDisplayModes.count
+    f.adapter.acceptGeometryMode = false
+    do {
+        try await f.coordinator.setDisplayMode(uhd60, for: key)
+        throw Failure(description: "ignored display mode request reported success")
+    } catch DisplayGeometryError.unconfirmed {}
+    try equal(f.adapter.geometries[3]?.current, uhd120, "ignored mode request overwrote observed mode")
+    try equal(f.adapter.submittedDisplayModes.count, beforeRejected + 1, "rejected request wrote more than once")
+    f.coordinator.stop()
+}
+
 @main
 private enum Phase2Tests {
     @MainActor static func main() async {
@@ -414,6 +559,11 @@ private enum Phase2Tests {
             runner.count += 1
             print("PASS color switches retain timing, revalidate identity and verify hardware readback")
         } catch { runner.failures.append("FAIL color mode switching: \(error)") }
+        do {
+            try await testGeometryChanges()
+            runner.count += 1
+            print("PASS display mode refresh and rotation controls validate identity and verify readback")
+        } catch { runner.failures.append("FAIL geometry controls: \(error)") }
 
         runner.run("saved color lock follows identity and timing with rules off, paused, woken and stopped") {
             let f = try fixture(config([], automatic: false, stabilization: 3), [display(3, external1, externalFamily)])
@@ -531,6 +681,134 @@ private enum Phase2Tests {
             f.coordinator.stop()
             f.clock.advance(60)
             try equal(f.adapter.submittedModes, [rgb], "protection survived shutdown")
+        }
+
+        runner.run("saved geometry lock follows identity and timing with rules off, paused and woken") {
+            let f = try fixture(config([], automatic: false, stabilization:3), [display(3, external1, externalFamily)])
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            let uhd60 = modeOption(3840, 2160, hz:60)
+            let uhd120 = modeOption(3840, 2160, hz:120)
+            let fhd60 = modeOption(1920, 1080, hz:60)
+            f.adapter.geometries[3] = DisplayGeometry(
+                current: uhd120,
+                modes: [uhd120, uhd60, fhd60],
+                rotationDegrees: 90,
+                supportsRotation: true
+            )
+            f.coordinator.start()
+            try f.coordinator.setDisplayModePreference(uhd120.preference, for: key)
+            try f.coordinator.setRefreshRatePreference(120, for: key)
+            try f.coordinator.setRotationPreference(90, for: key)
+            f.coordinator.stop()
+            let runtime = try AutomationCoordinator(
+                configurationStore: f.configurationStore,
+                runtimeStateStore: f.stateStore,
+                adapter: f.adapter,
+                scheduler: f.clock,
+                debounceSeconds: 1
+            )
+            let drift = DisplayGeometry(
+                current: fhd60,
+                modes: [uhd120, uhd60, fhd60],
+                rotationDegrees: 0,
+                supportsRotation: true
+            )
+            f.adapter.geometries[3] = drift
+            runtime.start()
+            runtime.handleDisplayEvent()
+            f.clock.advance(2)
+            try expect(
+                f.adapter.submittedDisplayModes.isEmpty && f.adapter.submittedRotations.isEmpty,
+                "event shortened startup geometry stabilization"
+            )
+            f.clock.advance(2)
+            try equal(f.adapter.submittedRotations.count, 1, "restart did not restore rotation")
+            try equal(f.adapter.submittedDisplayModes.count, 1, "restart did not restore display mode after rotation settled")
+            f.clock.advance(1)
+            try equal(f.adapter.geometries[3]?.current, uhd120, "display mode was not restored")
+            try equal(f.adapter.geometries[3]?.rotationDegrees, 90, "rotation was not restored")
+            try expect(runtime.status.geometryWarnings[external1] == nil, "restored geometry retained a warning")
+            try expect(!runtime.status.configuration.automatic.isEnabled && !runtime.status.isPaused, "restoration changed rule state")
+
+            runtime.pause()
+            f.adapter.geometries[3] = drift
+            runtime.handleWake()
+            runtime.handleDisplayEvent()
+            f.clock.advance(2)
+            try equal(f.adapter.submittedRotations.count, 1, "early wake geometry restoration")
+            f.clock.advance(2)
+            try equal(f.adapter.submittedRotations.count, 2, "explicit pause disabled geometry protection")
+            f.clock.advance(1)
+            try equal(f.adapter.submittedDisplayModes.count, 2, "woken display mode restoration missing")
+            try equal(runtime.status.pauseReason, .explicit, "geometry protection resumed rules")
+            runtime.stop()
+            f.clock.advance(20)
+            try equal(f.adapter.submittedDisplayModes.count, 2, "geometry protection survived shutdown")
+        }
+
+        runner.run("geometry protection reports unavailable values without retry loops") {
+            let f = try fixture(config([], automatic: false, stabilization:0), [display(3, external1, externalFamily)], attempts: 1)
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            let uhd60 = modeOption(3840, 2160, hz:60)
+            let uhd120 = modeOption(3840, 2160, hz:120)
+            let fhd60 = modeOption(1920, 1080, hz:60)
+            f.adapter.geometries[3] = DisplayGeometry(
+                current: uhd120,
+                modes: [uhd120, uhd60, fhd60],
+                rotationDegrees: 90,
+                supportsRotation: true
+            )
+            f.coordinator.start()
+            try f.coordinator.setDisplayModePreference(uhd120.preference, for: key)
+            try f.coordinator.setRefreshRatePreference(120, for: key)
+            try f.coordinator.setRotationPreference(90, for: key)
+            f.adapter.geometries[3] = DisplayGeometry(
+                current: fhd60,
+                modes: [fhd60, uhd60],
+                rotationDegrees: 0,
+                supportsRotation: false
+            )
+            f.coordinator.handleDisplayEvent()
+            f.clock.advance(2)
+            try equal(f.adapter.geometries[3]?.current, uhd60, "available display mode lock was not restored")
+            let warning = f.coordinator.status.geometryWarnings[external1] ?? ""
+            try expect(warning.contains("旋转控制不可用") && warning.contains("首选刷新率不可用"), "unavailable geometry properties were not reported together")
+            try equal(f.adapter.submittedDisplayModes.count, 1, "unavailable values caused repeated mode writes")
+            f.clock.advance(20)
+            try equal(f.adapter.submittedDisplayModes.count, 1, "geometry watch retried unavailable mode locks")
+            f.coordinator.stop()
+        }
+
+        runner.run("geometry protection bounds failed readbacks") {
+            let f = try fixture(config([], automatic: false, stabilization:0), [display(3, external1, externalFamily)], attempts: 1)
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            let uhd60 = modeOption(3840, 2160, hz:60)
+            let fhd60 = modeOption(1920, 1080, hz:60)
+            f.adapter.geometries[3] = DisplayGeometry(
+                current: uhd60,
+                modes: [uhd60, fhd60],
+                rotationDegrees: 0,
+                supportsRotation: true
+            )
+            f.coordinator.start()
+            try f.coordinator.setDisplayModePreference(uhd60.preference, for: key)
+            f.adapter.geometries[3] = DisplayGeometry(
+                current: fhd60,
+                modes: [uhd60, fhd60],
+                rotationDegrees: 0,
+                supportsRotation: true
+            )
+            f.adapter.acceptGeometryMode = false
+            f.coordinator.handleDisplayEvent()
+            f.clock.advance(2)
+            try equal(f.adapter.submittedDisplayModes.count, 1, "failed geometry readback wrote repeatedly")
+            try expect(f.coordinator.status.geometryWarnings[external1] != nil, "failed geometry readback was not surfaced")
+            f.clock.advance(20)
+            try equal(f.adapter.submittedDisplayModes.count, 1, "bounded geometry retries were exceeded")
+            f.coordinator.stop()
         }
 
         runner.run("inventory truth includes active online mirror disabled and history states") {

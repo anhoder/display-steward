@@ -128,6 +128,27 @@ final class DisplayController: DisplayManagingRuntime {
     @MainActor func setColorMode(_ mode: DisplayColorMode, for display: EvaluatedDisplayKey) async throws {
         try await coordinator.setColorMode(mode, for: display)
     }
+    func displayGeometry(for display: EvaluatedDisplayKey) throws -> DisplayGeometry {
+        try coordinator.displayGeometry(for: display)
+    }
+    @MainActor func setDisplayMode(_ mode: DisplayModeOption, for display: EvaluatedDisplayKey) async throws {
+        try await coordinator.setDisplayMode(mode, for: display)
+    }
+    @MainActor func setRefreshRate(_ refreshRate: Double, for display: EvaluatedDisplayKey) async throws {
+        try await coordinator.setRefreshRate(refreshRate, for: display)
+    }
+    @MainActor func setRotation(_ degrees: Double, for display: EvaluatedDisplayKey) async throws {
+        try await coordinator.setRotation(degrees, for: display)
+    }
+    func setDisplayModePreference(_ preference: DisplayModePreference?, for display: EvaluatedDisplayKey) throws {
+        try coordinator.setDisplayModePreference(preference, for: display)
+    }
+    func setRefreshRatePreference(_ preference: Double?, for display: EvaluatedDisplayKey) throws {
+        try coordinator.setRefreshRatePreference(preference, for: display)
+    }
+    func setRotationPreference(_ preference: Double?, for display: EvaluatedDisplayKey) throws {
+        try coordinator.setRotationPreference(preference, for: display)
+    }
     func previewConfigurationReadOnly(
         _ configuration: AppConfiguration,
         observation: ObservedDisplaySnapshot?
@@ -668,11 +689,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                     systemName.indentationLevel = 1
                     menu.addItem(systemName)
                 }
-                if row.mode != nil {
-                    let mode = NSMenuItem(title: row.modeSummary, action: nil, keyEquivalent: "")
-                    mode.isEnabled = false
-                    mode.indentationLevel = 1
-                    menu.addItem(mode)
+                if let display = row.geometryTarget {
+                    let kinds: [DisplayGeometryMenu.Kind] = [.displayMode, .refreshRate, .rotation]
+                    for kind in kinds {
+                        let geometryItem = NSMenuItem(title: kind.title, action: nil, keyEquivalent: "")
+                        geometryItem.submenu = DisplayGeometryMenu(runtime: controller, display: display, kind: kind)
+                        geometryItem.indentationLevel = 1
+                        menu.addItem(geometryItem)
+                    }
                 }
                 if let display = row.colorModeTarget {
                     let colorItem = NSMenuItem(title: "色彩模式", action: nil, keyEquivalent: "")
