@@ -598,9 +598,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let status = controller.status
         let presentation = PresentationText.menu(status: status)
         let menu = NSMenu()
+        menu.minimumWidth = 320
+
         let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
+
         let profilesItem = NSMenuItem(title: "配置档", action: nil, keyEquivalent: "")
         let profilesMenu = NSMenu(title: "配置档")
         let profileEntries = PresentationText.profileMenuEntries(status: status)
@@ -637,15 +640,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let summaryItem = NSMenuItem(title: PresentationText.settingsSummary(status: status).onlineActiveSummary, action: nil, keyEquivalent: "")
         summaryItem.isEnabled = false
         menu.addItem(summaryItem)
-        let restoreAllItem = NSMenuItem(title: PresentationText.restoreAllTitle, action: #selector(restoreAllDisplays), keyEquivalent: "")
-        restoreAllItem.target = self
-        restoreAllItem.isEnabled = presentation.restoreAllEnabled
-        menu.addItem(restoreAllItem)
-        if !presentation.restoreAllEnabled {
-            let recoveryExplanation = NSMenuItem(title: presentation.restoreAllExplanation, action: nil, keyEquivalent: "")
-            recoveryExplanation.isEnabled = false
-            menu.addItem(recoveryExplanation)
-        }
         let automaticItem = NSMenuItem(title: presentation.automationAction.rawValue, action: #selector(toggleAutomatic(_:)), keyEquivalent: "")
         automaticItem.target = self
         automaticItem.representedObject = presentation.automationAction
@@ -655,31 +649,52 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(evaluationItem)
         menu.addItem(.separator())
 
-        let displaysItem = NSMenuItem(title: "显示器", action: nil, keyEquivalent: "")
-        let displaysMenu = NSMenu(title: "显示器")
         if presentation.displays.isEmpty {
             let empty = NSMenuItem(title: "当前没有显示器记录", action: nil, keyEquivalent: "")
             empty.isEnabled = false
-            displaysMenu.addItem(empty)
+            menu.addItem(empty)
         } else {
-            for row in presentation.displays {
-                let item = NSMenuItem(title: "\(row.title) — \(row.stateSummary)", action: nil, keyEquivalent: "")
-                let submenu = NSMenu(title: row.title)
-                let state = NSMenuItem(title: row.rowDetail, action: nil, keyEquivalent: "")
-                state.isEnabled = false
-                submenu.addItem(state)
+            for (index, row) in presentation.displays.enumerated() {
+                let headerItem = NSMenuItem()
+                headerItem.view = makeDisplayMenuHeader(
+                    row: row,
+                    switchTarget: self,
+                    switchAction: #selector(displayMenuSwitchChanged(_:))
+                )
+                menu.addItem(headerItem)
                 if let secondaryName = row.secondaryName {
                     let systemName = NSMenuItem(title: "系统名称：\(secondaryName)", action: nil, keyEquivalent: "")
                     systemName.isEnabled = false
-                    submenu.addItem(systemName)
+                    systemName.indentationLevel = 1
+                    menu.addItem(systemName)
+                }
+                if row.mode != nil {
+                    let mode = NSMenuItem(title: row.modeSummary, action: nil, keyEquivalent: "")
+                    mode.isEnabled = false
+                    mode.indentationLevel = 1
+                    menu.addItem(mode)
                 }
                 if let display = row.colorModeTarget {
                     let colorItem = NSMenuItem(title: "色彩模式", action: nil, keyEquivalent: "")
                     colorItem.submenu = DisplayColorMenu(runtime: controller, display: display)
-                    submenu.addItem(colorItem)
+                    colorItem.indentationLevel = 1
+                    menu.addItem(colorItem)
                 }
-                if row.runtimeID != nil, let expectedTarget = row.target, let action = row.manualAction {
-                    submenu.addItem(.separator())
+                if row.recoveryEvidence == .pendingConfirmation, let expectedTarget = row.target, let action = row.manualAction {
+                    let confirm = NSMenuItem(
+                        title: row.manualActionTitle ?? "确认恢复",
+                        action: #selector(performDisplayMenuAction(_:)),
+                        keyEquivalent: ""
+                    )
+                    confirm.target = self
+                    confirm.representedObject = ManualDisplayMenuCommand(
+                        rowID: row.id,
+                        expectedTarget: expectedTarget,
+                        action: action
+                    )
+                    confirm.indentationLevel = 1
+                    menu.addItem(confirm)
+                } else if row.runtimeID != nil, let expectedTarget = row.target, let action = row.manualAction {
                     let actionItem = NSMenuItem(
                         title: row.manualActionTitle ?? (action == .enable ? "手动开启" : "手动关闭…"),
                         action: #selector(performDisplayMenuAction(_:)),
@@ -691,14 +706,31 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
                         expectedTarget: expectedTarget,
                         action: action
                     )
-                    submenu.addItem(actionItem)
+                    actionItem.indentationLevel = 1
+                    menu.addItem(actionItem)
                 }
-                item.submenu = submenu
-                displaysMenu.addItem(item)
+                let reveal = NSMenuItem(title: "在设置中查看…", action: #selector(openDisplayInSettings(_:)), keyEquivalent: "")
+                reveal.target = self
+                reveal.representedObject = row.id
+                reveal.indentationLevel = 1
+                menu.addItem(reveal)
+                if index < presentation.displays.count - 1 { menu.addItem(.separator()) }
             }
         }
-        displaysItem.submenu = displaysMenu
-        menu.addItem(displaysItem)
+        menu.addItem(.separator())
+
+        let restoreAllItem = NSMenuItem(title: PresentationText.restoreAllTitle, action: #selector(restoreAllDisplays), keyEquivalent: "")
+        restoreAllItem.target = self
+        restoreAllItem.isEnabled = presentation.restoreAllEnabled
+        restoreAllItem.toolTip = presentation.restoreAllExplanation
+        menu.addItem(restoreAllItem)
+        if presentation.restoreAllEnabled {
+            let recoveryExplanation = NSMenuItem(title: presentation.restoreAllExplanation, action: nil, keyEquivalent: "")
+            recoveryExplanation.isEnabled = false
+            recoveryExplanation.indentationLevel = 1
+            menu.addItem(recoveryExplanation)
+        }
+
         let hotKeyItem = NSMenuItem(title: "快捷键：\(configuredHotKey.displayName)（切换内置显示器）", action: nil, keyEquivalent: "")
         hotKeyItem.isEnabled = false
         menu.addItem(hotKeyItem)
@@ -710,6 +742,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openSettings() { settingsWindowController.show() }
+
+    @objc private func openDisplayInSettings(_ sender: NSMenuItem) {
+        settingsWindowController.showDisplays(selecting: sender.representedObject as? String)
+    }
+
+    @objc private func displayMenuSwitchChanged(_ sender: DisplayMenuSwitch) {
+        guard let rowID = sender.rowID,
+              let expectedTarget = sender.expectedTarget,
+              let action = sender.expectedAction else { return }
+        let command = ManualDisplayMenuCommand(rowID: rowID, expectedTarget: expectedTarget, action: action)
+        statusItem.menu?.cancelTracking()
+        DispatchQueue.main.async { [weak self] in
+            self?.performManualDisplayCommand(command)
+        }
+    }
     @objc private func activateProfileFromMenu(_ sender: NSMenuItem) {
         guard let profileID = sender.representedObject as? UUID else { return }
         guard settingsWindowController.prepareForExternalProfileActivation() else { return }
@@ -774,6 +821,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func performDisplayMenuAction(_ sender: NSMenuItem) {
         guard let command = sender.representedObject as? ManualDisplayMenuCommand else { return }
+        performManualDisplayCommand(command)
+    }
+
+    private func performManualDisplayCommand(_ command: ManualDisplayMenuCommand) {
+        defer { updateMenu() }
         do {
             let refreshed = try controller.refresh()
             let row = try PresentationText.resolveManualDisplayCommand(

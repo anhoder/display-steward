@@ -10,9 +10,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Color choices refresh after switching display cables. A temporarily unavailable signal no longer leaves the Settings picker disabled.
+- Menu bar and Settings switches now draw an explicit accent-colored on track instead of relying on AppKit's inactive-window gray styling, so an enabled display switch is visibly on.
 
 ### Added
 
+- Display status now uses a consistent color language: green for active/drawable, blue for online, orange for disabled-by-app or pending recovery, red for unresolved/uncertain recovery, and gray for not currently observed. The Displays page includes a legend, and the menu bar uses the same colors.
+- The menu bar now lists each display as an inline device section with a colored status light, main/recovery badges, a connection switch, display mode summary, Color Mode submenu, recovery confirmation, and a direct entry into Settings.
+- The Displays page was rebuilt around selectable status rows, a connection switch, grouped detail cards, and automatic selection of the first display.
+- Settings now uses persistent 通用 / 规则 / 显示器 tabs, a simplified profile sidebar (new, delete, reload), compact status, profile, and shortcut cards with labeled form rows, labeled refresh/pause and rule actions, text-labeled per-display action segments, and a fixed save footer with visible saved/unsaved state and Command-S. Read-only evaluation counts, duplicate editing labels, and the per-display technical information grid are no longer shown inline; display configuration and hardware details remain available through tooltips, and display connection switching now sits in the display header. Rule editor name/enable labels and the fallback hint were removed or moved to tooltips, and card spacing/width were eased.
 - Inspect and switch per-display color depth, SDR/HDR, RGB/YCbCr, sampling and range combinations from Settings or the menu bar without changing resolution or refresh rate.
 - Lock a display's preferred color mode across reconnections and restarts, with optional 8-bit SDR fallback independent of rule automation.
 

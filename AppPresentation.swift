@@ -139,6 +139,14 @@ extension ColorPreference {
     }
 }
 
+enum DisplayStatusTone: Equatable {
+    case active
+    case online
+    case warning
+    case critical
+    case historical
+}
+
 struct DisplayPresentationRow: Equatable {
     var id: String
     var runtimeID: UInt32?
@@ -177,6 +185,17 @@ struct DisplayPresentationRow: Equatable {
     var kindName: String { isBuiltIn ? "内置显示器" : "外接显示器" }
     var stateSummary: String {
         [state.presentationName, recoveryStatusText].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    var statusTone: DisplayStatusTone {
+        if recoveryStatusText == "仍需恢复" || recoveryStatusText == "恢复状态不确定" { return .critical }
+        if recoveryEvidence == .pendingConfirmation || recoveryStatusText == "恢复待确认" { return .warning }
+        switch state {
+        case .active: return .active
+        case .online: return .online
+        case .disabledByThisAppConnectionUnknown: return .warning
+        case .notObserved: return .historical
+        }
     }
 
     var manualActionTitle: String? {

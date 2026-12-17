@@ -526,14 +526,17 @@ runner.run("settings window unifies summary, rules, and displays") {
     guard let content = settings.window?.contentView else { throw Failure(description: "settings content missing") }
     try equal(settings.window?.title, "Display Steward 设置", "settings title changed")
     let buttonTitles = allSubviews(of: content).compactMap { ($0 as? NSButton)?.title }
-    try expect(buttonTitles.contains("启用自动化"), "automation master missing")
-    try expect(buttonTitles.contains("编辑规则…"), "rules summary entry missing")
-    try expect(buttonTitles.contains("管理显示器…"), "displays summary entry missing")
+    try expect(buttonTitles.contains("启用"), "automation master missing")
     try expect(!buttonTitles.contains("关闭内置显示器") && !buttonTitles.contains("恢复内置显示器"), "fixed built-in buttons survived")
-    try expect(allSubviews(of: content).compactMap { $0 as? NSSegmentedControl }.isEmpty, "separate management navigation survived")
+    let navigation = allSubviews(of: content).compactMap { $0 as? NSSegmentedControl }
+    try equal(navigation.count, 1, "settings section navigation changed")
+    let sectionTabs = navigation[0]
+    try equal(sectionTabs.segmentCount, 3, "settings section navigation segment count changed")
+    try equal((0..<3).map { sectionTabs.label(forSegment: $0) }, ["通用", "规则", "显示器"], "settings section names changed")
+    try equal(sectionTabs.identifier?.rawValue, "settingsSectionTabs", "settings section identifier changed")
     content.layoutSubtreeIfNeeded()
     let cardIDs = Set(allSubviews(of: content).compactMap { $0.identifier?.rawValue })
-    let expectedCardIDs = Set(["settingsStatusCard", "settingsAutomationCard", "settingsRulesCard", "settingsDisplaysCard", "settingsApplicationCard"])
+    let expectedCardIDs = Set(["settingsStatusCard", "settingsAutomationCard", "settingsApplicationCard"])
     try expect(expectedCardIDs.isSubset(of: cardIDs), "settings summary sections are not visually grouped")
     let cards = allSubviews(of: content).filter { view in
         guard let identifier = view.identifier?.rawValue else { return false }
@@ -544,16 +547,19 @@ runner.run("settings window unifies summary, rules, and displays") {
 
     settings.showDetail(.rules)
     try equal(settings.activeDetail, .rules, "rules did not open in the settings detail layer")
+    try equal(sectionTabs.selectedSegment, 1, "rules tab was not selected")
     try expect(settings.rulesController.view.superview != nil, "rules detail was not attached to settings")
     let ruleDocumentStacks = allSubviews(of: settings.rulesController.view).compactMap { ($0 as? NSScrollView)?.documentView as? NSStackView }
     try expect(!ruleDocumentStacks.isEmpty && ruleDocumentStacks.allSatisfy { $0.isFlipped }, "rule editor starts away from the top edge")
     settings.showDetail(.displays)
     try equal(settings.activeDetail, .displays, "displays did not open in the settings detail layer")
+    try equal(sectionTabs.selectedSegment, 2, "displays tab was not selected")
     try expect(settings.displaysController.view.superview != nil, "displays detail was not attached to settings")
     let displayDocumentStacks = allSubviews(of: settings.displaysController.view).compactMap { ($0 as? NSScrollView)?.documentView as? NSStackView }
     try expect(!displayDocumentStacks.isEmpty && displayDocumentStacks.allSatisfy { $0.isFlipped }, "display details start away from the top edge")
     settings.showSummary()
     try equal(settings.activeDetail, nil, "settings summary did not return")
+    try equal(sectionTabs.selectedSegment, 0, "summary tab did not return")
 }
 
 runner.run("standard edit shortcuts route to settings text fields") {
@@ -1227,11 +1233,15 @@ runner.run("Settings exposes Profile hierarchy identifiers and cancel guard") {
         try expect(identifiers.contains(identifier), "Settings hierarchy omitted \(identifier)")
     }
     let labels = allSubviews(of: content).compactMap { ($0 as? NSTextField)?.stringValue }
-    try expect(labels.contains(where: { $0.contains("当前配置档") }), "Settings omitted visible Active indicator")
-    try expect(labels.contains(where: { $0.contains("正在编辑") }), "Settings omitted visible selected indicator")
+    try expect(labels.contains(where: { $0.contains("最近评估") }) == false, "Settings still shows read-only evaluation details")
+    let tooltips = allSubviews(of: content).compactMap(\.toolTip)
+    try expect(tooltips.contains("当前配置档"), "Settings omitted Active indicator")
+    let nameField = allSubviews(of: content).compactMap { $0 as? NSTextField }.first { $0.identifier?.rawValue == "profileNameField" }
+    try expect(nameField?.toolTip == "当前配置档", "Active Profile name field lost its context")
     let selectedInactive = try settings.profileViewModel.selectProfile(id: inactive.id)
     try expect(selectedInactive, "Settings could not select inactive Profile")
     settings.refresh()
+    try expect(nameField?.toolTip == "未激活配置档", "inactive Profile name field lost its context")
     let inactiveButtons = allSubviews(of: content).compactMap { ($0 as? NSButton)?.title }
     try expect(inactiveButtons.contains("保存") && inactiveButtons.contains("保存并激活"), "inactive Profile actions omitted save or save-and-activate")
     try equal(runtime.status.activeProfile?.id == inactive.id, false, "Settings selection activated the inactive Profile")

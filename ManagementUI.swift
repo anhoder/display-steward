@@ -10,9 +10,9 @@ enum InterfaceMetrics {
     static let space5: CGFloat = 24
     static let space6: CGFloat = 32
     static let settingsWindowSize = NSSize(width: 1160, height: 720)
-    static let settingsContentWidth: CGFloat = 760
+    static let settingsContentWidth: CGFloat = 720
     static let profilesListWidth: CGFloat = 272
-    static let rulesListWidth: CGFloat = 248
+    static let rulesListWidth: CGFloat = 296
     static let displaysListWidth: CGFloat = 292
     static let controlWidth: CGFloat = 160
     static let compactControlWidth: CGFloat = 80
@@ -24,6 +24,404 @@ enum InterfaceColors {
     static let secondaryText = NSColor.secondaryLabelColor
     static let warning = NSColor.systemOrange
     static let destructive = NSColor.systemRed
+    static let neutral = NSColor.systemGray
+    static let selectionFill = NSColor.controlAccentColor.withAlphaComponent(0.14)
+    static let selectionStroke = NSColor.controlAccentColor.withAlphaComponent(0.35)
+
+    static func statusColor(_ tone: DisplayStatusTone) -> NSColor {
+        switch tone {
+        case .active: return .systemGreen
+        case .online: return .systemBlue
+        case .warning: return .systemOrange
+        case .critical: return .systemRed
+        case .historical: return .systemGray
+        }
+    }
+}
+
+final class StatusDotView: NSView {
+    var tone: DisplayStatusTone { didSet { needsDisplay = true } }
+
+    init(tone: DisplayStatusTone, diameter: CGFloat = 10, accessibilityLabel: String? = nil) {
+        self.tone = tone
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        widthAnchor.constraint(equalToConstant: diameter).isActive = true
+        heightAnchor.constraint(equalToConstant: diameter).isActive = true
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityLabel(accessibilityLabel ?? "状态")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = InterfaceColors.statusColor(tone).cgColor
+        layer?.cornerRadius = bounds.height / 2
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+final class TagView: NSView {
+    private let color: NSColor
+
+    init(text: String, color: NSColor, fontSize: CGFloat = 10, weight: NSFont.Weight = .semibold) {
+        self.color = color
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.masksToBounds = true
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: fontSize, weight: weight)
+        label.textColor = color
+        label.translatesAutoresizingMaskIntoConstraints = false
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 1.5),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1.5)
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.required, for: .horizontal)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        layer?.backgroundColor = color.withAlphaComponent(0.16).cgColor
+        layer?.cornerRadius = bounds.height / 2
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+}
+
+private final class DisplayTableRowView: NSTableRowView {
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        let rect = bounds.insetBy(dx: 6, dy: 3)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        InterfaceColors.selectionFill.setFill()
+        path.fill()
+        if isEmphasized {
+            InterfaceColors.selectionStroke.setStroke()
+            path.lineWidth = 1
+            path.stroke()
+        }
+    }
+}
+
+private func makeStatusTag(_ text: String, tone: DisplayStatusTone) -> TagView {
+    TagView(text: text, color: InterfaceColors.statusColor(tone), fontSize: 11, weight: .medium)
+}
+
+private func makeDisplayIcon(for row: DisplayPresentationRow, size: CGFloat = 18) -> NSImageView {
+    let symbol: String
+    if row.isBuiltIn { symbol = "laptopcomputer" }
+    else if row.isHistorical { symbol = "rectangle.dashed" }
+    else { symbol = "display" }
+    let configuration = NSImage.SymbolConfiguration(pointSize: size, weight: .regular)
+    let image = NSImage(systemSymbolName: symbol, accessibilityDescription: row.kindName)?
+        .withSymbolConfiguration(configuration) ?? NSImage()
+    let imageView = NSImageView(image: image)
+    imageView.translatesAutoresizingMaskIntoConstraints = false
+    imageView.contentTintColor = row.isHistorical ? InterfaceColors.secondaryText : InterfaceColors.primaryText
+    imageView.setContentHuggingPriority(.required, for: .horizontal)
+    imageView.setContentCompressionResistancePriority(.required, for: .horizontal)
+    return imageView
+}
+
+private func makeSpacerView() -> NSView {
+    let spacer = NSView()
+    spacer.translatesAutoresizingMaskIntoConstraints = false
+    spacer.setContentHuggingPriority(.init(1), for: .horizontal)
+    spacer.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+    return spacer
+}
+
+private func makeSymbolImage(_ name: String, pointSize: CGFloat = 13, weight: NSFont.Weight = .medium) -> NSImage {
+    let configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+    return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration) ?? NSImage()
+}
+
+private func makeSymbolView(_ name: String, pointSize: CGFloat = 13, weight: NSFont.Weight = .medium, tint: NSColor = InterfaceColors.secondaryText) -> NSImageView {
+    let imageView = NSImageView(image: makeSymbolImage(name, pointSize: pointSize, weight: weight))
+    imageView.translatesAutoresizingMaskIntoConstraints = false
+    imageView.contentTintColor = tint
+    imageView.setContentHuggingPriority(.required, for: .horizontal)
+    imageView.setContentCompressionResistancePriority(.required, for: .horizontal)
+    return imageView
+}
+
+private func configureIconButton(
+    _ button: NSButton,
+    systemName: String,
+    label: String,
+    tint: NSColor? = nil
+) {
+    button.title = ""
+    button.image = makeSymbolImage(systemName, pointSize: 14, weight: .medium)
+    button.imagePosition = .imageOnly
+    button.imageScaling = .scaleProportionallyDown
+    button.isBordered = false
+    button.toolTip = label
+    button.setAccessibilityLabel(label)
+    if let tint { button.contentTintColor = tint } else { button.contentTintColor = InterfaceColors.secondaryText }
+    button.translatesAutoresizingMaskIntoConstraints = false
+    button.widthAnchor.constraint(equalToConstant: 28).isActive = true
+    button.heightAnchor.constraint(equalToConstant: 26).isActive = true
+}
+
+private func makeIconButton(
+    systemName: String,
+    label: String,
+    target: AnyObject?,
+    action: Selector?,
+    tint: NSColor? = nil
+) -> NSButton {
+    let button = NSButton(image: makeSymbolImage(systemName, pointSize: 14, weight: .medium), target: target, action: action)
+    configureIconButton(button, systemName: systemName, label: label, tint: tint)
+    return button
+}
+
+private func makeTextIconButton(
+    title: String,
+    systemName: String? = nil,
+    target: AnyObject?,
+    action: Selector?,
+    tint: NSColor? = nil,
+    controlSize: NSControl.ControlSize = .regular
+) -> NSButton {
+    let button: NSButton
+    if let systemName {
+        button = NSButton(
+            title: title,
+            image: makeSymbolImage(systemName, pointSize: 12, weight: .medium),
+            target: target,
+            action: action
+        )
+        button.imagePosition = .imageLeading
+    } else {
+        button = NSButton(title: title, target: target, action: action)
+    }
+    button.bezelStyle = .rounded
+    button.controlSize = controlSize
+    if let tint { button.contentTintColor = tint }
+    button.translatesAutoresizingMaskIntoConstraints = false
+    return button
+}
+
+func makeDetailCard(title: String, systemImage: String? = nil, subtitle: String? = nil) -> (NSBox, NSStackView) {
+    let card = NSBox()
+    card.boxType = .custom
+    card.borderWidth = 1
+    card.cornerRadius = 10
+    card.fillColor = .controlBackgroundColor
+    card.borderColor = .separatorColor
+    card.titlePosition = .noTitle
+    card.contentViewMargins = NSSize(width: InterfaceMetrics.space4, height: InterfaceMetrics.space4)
+    let content = NSStackView()
+    content.orientation = .vertical
+    content.alignment = .leading
+    content.spacing = InterfaceMetrics.space2
+    let header = NSStackView()
+    header.orientation = .horizontal
+    header.alignment = .centerY
+    header.spacing = InterfaceMetrics.space2
+    if let systemImage {
+        header.addArrangedSubview(makeSymbolView(systemImage, pointSize: 13, weight: .semibold, tint: .controlAccentColor))
+    }
+    header.addArrangedSubview(makeLabel(title, style: .section))
+    content.addArrangedSubview(header)
+    if let subtitle {
+        let label = makeLabel(subtitle, style: .secondary)
+        label.maximumNumberOfLines = 3
+        content.addArrangedSubview(label)
+    }
+    card.contentView = content
+    return (card, content)
+}
+
+class ColoredSwitch: NSControl {
+    var onTintColor: NSColor = .controlAccentColor
+    var state: NSControl.StateValue = .off {
+        didSet {
+            needsDisplay = true
+            updateAccessibilityValue()
+        }
+    }
+    private var isPressed = false
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        commonInit()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        commonInit()
+    }
+
+    private func commonInit() {
+        setAccessibilityRole(.checkBox)
+        updateAccessibilityValue()
+    }
+
+    private func updateAccessibilityValue() {
+        setAccessibilityValue(NSNumber(value: state == .on ? 1 : 0))
+    }
+
+    override var intrinsicContentSize: NSSize {
+        controlSize == .small ? NSSize(width: 34, height: 20) : NSSize(width: 44, height: 24)
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            needsDisplay = true
+            updateAccessibilityValue()
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        isPressed = true
+        needsDisplay = true
+        state = state == .on ? .off : .on
+        isPressed = false
+        needsDisplay = true
+        if let action { sendAction(action, to: target) }
+    }
+
+    override func performClick(_ sender: Any?) {
+        guard isEnabled else { return }
+        state = state == .on ? .off : .on
+        if let action { sendAction(action, to: target) }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isOn = state == .on
+        let pillRect = bounds.insetBy(dx: 0.5, dy: 1.5)
+        let cornerRadius = pillRect.height / 2
+        let trackPath = NSBezierPath(roundedRect: pillRect, xRadius: cornerRadius, yRadius: cornerRadius)
+
+        let trackColor: NSColor
+        if isOn {
+            let base = isPressed ? onTintColor.blended(withFraction: 0.15, of: .black) ?? onTintColor : onTintColor
+            trackColor = base.withAlphaComponent(isEnabled ? 1 : 0.4)
+        } else {
+            trackColor = NSColor.labelColor.withAlphaComponent(isEnabled ? (isPressed ? 0.36 : 0.26) : 0.12)
+        }
+        trackColor.setFill()
+        trackPath.fill()
+
+        let knobInset: CGFloat = 2
+        let knobDiameter = pillRect.height - knobInset * 2
+        let knobX = isOn
+            ? pillRect.maxX - knobInset - knobDiameter
+            : pillRect.minX + knobInset
+        let knobRect = NSRect(x: knobX, y: pillRect.minY + knobInset, width: knobDiameter, height: knobDiameter)
+        let knobPath = NSBezierPath(ovalIn: knobRect)
+        NSColor.white.withAlphaComponent(isEnabled ? 1 : 0.7).setFill()
+        knobPath.fill()
+    }
+}
+
+final class DisplayMenuSwitch: ColoredSwitch {
+    var rowID: String?
+    var expectedTarget: DisplayTarget?
+    var expectedAction: DisplayAction?
+}
+
+func makeDisplayMenuHeader(
+    row: DisplayPresentationRow,
+    switchTarget: AnyObject?,
+    switchAction: Selector?
+) -> NSView {
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 46))
+    let stack = NSStackView()
+    stack.orientation = .horizontal
+    stack.alignment = .centerY
+    stack.spacing = InterfaceMetrics.space2
+    stack.edgeInsets = NSEdgeInsets(top: 6, left: 12, bottom: 6, right: 12)
+    stack.translatesAutoresizingMaskIntoConstraints = false
+    container.addSubview(stack)
+    NSLayoutConstraint.activate([
+        stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+        stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+        stack.topAnchor.constraint(equalTo: container.topAnchor),
+        stack.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+    ])
+
+    let dot = StatusDotView(tone: row.statusTone, diameter: 10, accessibilityLabel: "\(row.title)：\(row.stateSummary)")
+    let icon = makeDisplayIcon(for: row, size: 16)
+    stack.addArrangedSubview(dot)
+    stack.addArrangedSubview(icon)
+
+    let titleLabel = makeLabel(row.title, style: .body)
+    titleLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+    titleLabel.maximumNumberOfLines = 1
+    titleLabel.lineBreakMode = .byTruncatingTail
+    titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    let titleRow = NSStackView(views: [titleLabel])
+    titleRow.orientation = .horizontal
+    titleRow.alignment = .centerY
+    titleRow.spacing = InterfaceMetrics.space1
+    if row.isMain {
+        titleRow.addArrangedSubview(TagView(text: "主", color: .controlAccentColor, fontSize: 9))
+    }
+    if row.recoveryEvidence != nil {
+        titleRow.addArrangedSubview(TagView(text: "可恢复", color: InterfaceColors.warning, fontSize: 9))
+    }
+
+    let statusText = [row.stateSummary, row.secondaryName].compactMap { $0 }.joined(separator: " · ")
+    let statusLabel = makeLabel(statusText, style: .secondary)
+    statusLabel.maximumNumberOfLines = 1
+    statusLabel.lineBreakMode = .byTruncatingTail
+    statusLabel.textColor = InterfaceColors.statusColor(row.statusTone)
+    statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    let textStack = NSStackView(views: [titleRow, statusLabel])
+    textStack.orientation = .vertical
+    textStack.alignment = .leading
+    textStack.spacing = 1
+    textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    stack.addArrangedSubview(textStack)
+    stack.addArrangedSubview(makeSpacerView())
+
+    if row.runtimeID != nil, !row.isHistorical {
+        if let action = row.manualAction {
+            let toggle = DisplayMenuSwitch()
+            toggle.controlSize = .small
+            toggle.state = (row.state == .active || row.state == .online) ? .on : .off
+            toggle.isEnabled = row.recoveryEvidence != .pendingConfirmation && switchTarget != nil && switchAction != nil
+            toggle.rowID = row.id
+            toggle.expectedTarget = row.target
+            toggle.expectedAction = action
+            toggle.target = switchTarget
+            toggle.action = switchAction
+            toggle.setAccessibilityLabel("\(row.manualActionTitle ?? "切换状态")：\(row.title)")
+            stack.addArrangedSubview(toggle)
+        } else {
+            stack.addArrangedSubview(makeLabel("不可操作", style: .secondary))
+        }
+    }
+    return container
 }
 
 private enum LabelStyle { case title, section, body, secondary }
@@ -179,28 +577,28 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
     private let summaryScroll = NSScrollView()
     private let summaryDocument = FlippedView()
     private let summaryStack = NSStackView()
-    private let detailView = NSView()
-    private let detailHost = NSView()
-    private let detailTitleLabel = makeLabel("", style: .title)
-    private let activeProfileLabel = makeLabel("", style: .title)
-    private let selectedProfileLabel = makeLabel("", style: .section)
-    private let stateLabel = makeLabel("", style: .body)
-    private let evaluationLabel = makeLabel("", style: .secondary)
-    private let rulesSummaryLabel = makeLabel("", style: .body)
-    private let displaysSummaryLabel = makeLabel("", style: .body)
+    private let sectionTabs = NSSegmentedControl(labels: ["通用", "规则", "显示器"], trackingMode: .selectOne, target: nil, action: nil)
+    private let pageHost = NSView()
+    private let stateIcon = NSImageView()
+    private let stateLabel = makeLabel("", style: .section)
     private let profileNameField = NSTextField(string: "")
-    private let automaticCheckbox = NSButton(checkboxWithTitle: "启用自动化", target: nil, action: nil)
-    private let pauseButton = NSButton(title: "暂停自动化", target: nil, action: nil)
-    private let pollingCheckbox = NSButton(checkboxWithTitle: "启用定时检查", target: nil, action: nil)
+    private let automaticCheckbox = NSButton(checkboxWithTitle: "启用", target: nil, action: nil)
+    private let pauseButton = NSButton(image: makeSymbolImage("pause.fill", pointSize: 14, weight: .medium), target: nil, action: nil)
+    private let pollingCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let pollingIntervalField = NSTextField(string: "3")
     private let shortcutRecorder = ShortcutRecorderButton()
-    private let resetShortcutButton = NSButton(title: "恢复默认", target: nil, action: nil)
+    private let resetShortcutButton = NSButton(image: makeSymbolImage("arrow.counterclockwise"), target: nil, action: nil)
     private let recoverySection = NSStackView()
     private let recoveryNoticeLabel = makeLabel("", style: .secondary)
     private let restoreAllButton = NSButton(title: PresentationText.restoreAllTitle, target: nil, action: nil)
     private let profileReloadNoticeLabel = makeLabel("", style: .secondary)
+    private let deleteProfileButton = NSButton(image: makeSymbolImage("trash"), target: nil, action: nil)
     private let saveButton = NSButton(title: "保存", target: nil, action: nil)
     private let saveAndActivateButton = NSButton(title: "保存并激活", target: nil, action: nil)
+    private let saveFooter = NSStackView()
+    private let saveSeparator = NSBox()
+    private let saveStateIcon = NSImageView()
+    private let saveStateLabel = makeLabel("", style: .secondary)
     let rulesController: RulesPageViewController
     let displaysController: DisplaysPageViewController
     private(set) var activeDetail: Detail?
@@ -249,26 +647,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func showDisplays(selecting rowID: String? = nil) {
+        showDetail(.displays)
+        if let rowID { displaysController.select(rowID: rowID) }
+        refresh()
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     func showSummary() {
         activeDetail = nil
+        sectionTabs.selectedSegment = 0
         installContent(summaryScroll)
     }
 
     func showDetail(_ detail: Detail) {
         activeDetail = detail
-        detailTitleLabel.stringValue = detail == .rules ? "规则草稿" : "显示器"
-        for subview in detailHost.subviews { subview.removeFromSuperview() }
+        sectionTabs.selectedSegment = detail == .rules ? 1 : 2
         let controller = detail == .rules ? rulesController : displaysController
-        let pageView = controller.view
-        pageView.translatesAutoresizingMaskIntoConstraints = false
-        detailHost.addSubview(pageView)
-        NSLayoutConstraint.activate([
-            pageView.leadingAnchor.constraint(equalTo: detailHost.leadingAnchor),
-            pageView.trailingAnchor.constraint(equalTo: detailHost.trailingAnchor),
-            pageView.topAnchor.constraint(equalTo: detailHost.topAnchor),
-            pageView.bottomAnchor.constraint(equalTo: detailHost.bottomAnchor)
-        ])
-        installContent(detailView)
+        installContent(controller.view)
         refresh()
     }
 
@@ -283,12 +680,34 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         restoringProfileSelection = false
 
         let presentation = viewModel.presentation
-        let activeName = viewModel.runtime.status.activeProfile?.name ?? "不可用"
-        activeProfileLabel.stringValue = "当前配置档：\(activeName)"
-        stateLabel.stringValue = presentation.automationState
-        stateLabel.textColor = presentation.hasFailure ? InterfaceColors.destructive : InterfaceColors.secondaryText
-        evaluationLabel.stringValue = "最近评估 · \(presentation.lastEvaluationSummary)"
-        pauseButton.title = presentation.pauseButtonTitle
+        let stateSymbol: String
+        let stateTint: NSColor
+        let shortState: String
+        if presentation.hasFailure {
+            stateSymbol = "exclamationmark.triangle.fill"
+            stateTint = InterfaceColors.destructive
+            shortState = "自动化异常"
+        } else if presentation.isPaused {
+            stateSymbol = "pause.circle.fill"
+            stateTint = InterfaceColors.warning
+            shortState = "自动化已暂停"
+        } else if presentation.automaticEnabled {
+            stateSymbol = "checkmark.circle.fill"
+            stateTint = InterfaceColors.statusColor(.active)
+            shortState = "自动化运行中"
+        } else {
+            stateSymbol = "pause.circle"
+            stateTint = InterfaceColors.secondaryText
+            shortState = "自动化已关闭"
+        }
+        stateIcon.image = makeSymbolImage(stateSymbol, pointSize: 16, weight: .semibold)
+        stateIcon.contentTintColor = stateTint
+        stateLabel.stringValue = shortState
+        stateLabel.textColor = presentation.hasFailure ? InterfaceColors.destructive : InterfaceColors.primaryText
+        stateLabel.toolTip = presentation.automationState
+        pauseButton.image = makeSymbolImage(presentation.isPaused ? "play.fill" : "pause.fill", pointSize: 14, weight: .medium)
+        pauseButton.toolTip = presentation.pauseButtonTitle
+        pauseButton.setAccessibilityLabel(presentation.pauseButtonTitle)
         pauseButton.isEnabled = presentation.automaticEnabled || presentation.isPaused
         shortcutRecorder.shortcut = shortcutProvider()
         recoverySection.isHidden = presentation.recoveryCount == 0
@@ -302,21 +721,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
             ? InterfaceColors.destructive
             : InterfaceColors.warning
 
+        deleteProfileButton.isEnabled = profileViewModel.draftProfile.map { _ in !profileViewModel.isSelectedProfileActive } ?? false
+        deleteProfileButton.toolTip = deleteProfileButton.isEnabled ? "删除配置档…" : "当前配置档不能删除"
+        deleteProfileButton.setAccessibilityLabel("删除配置档")
         guard let profile = profileViewModel.draftProfile else {
-            selectedProfileLabel.stringValue = "未选择配置档"
             profileNameField.stringValue = ""
             profileNameField.isEnabled = false
+            profileNameField.toolTip = "未选择配置档"
             automaticCheckbox.isEnabled = false
             pollingCheckbox.isEnabled = false
             pollingIntervalField.isEnabled = false
-            rulesSummaryLabel.stringValue = "没有可编辑的规则"
             saveButton.isEnabled = false
             saveAndActivateButton.isHidden = true
+            updateSaveStateIndicator(dirty: false, hasProfile: false)
             return
         }
-        selectedProfileLabel.stringValue = profileViewModel.isSelectedProfileActive
-            ? "正在编辑：\(profile.name) · 当前"
-            : "正在编辑：\(profile.name) · 未激活"
+        let isActiveProfile = profileViewModel.isSelectedProfileActive
+        profileNameField.toolTip = isActiveProfile ? "当前配置档" : "未激活配置档"
+        profileNameField.setAccessibilityLabel(isActiveProfile ? "配置档名称，当前配置档" : "配置档名称，未激活配置档")
         if window?.firstResponder !== profileNameField.currentEditor() { profileNameField.stringValue = profile.name }
         profileNameField.isEnabled = true
         automaticCheckbox.state = profile.automatic.isEnabled ? .on : .off
@@ -327,13 +749,36 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
             pollingIntervalField.doubleValue = profile.polling.intervalSeconds
         }
         pollingIntervalField.isEnabled = profile.automatic.isEnabled && profile.polling.isEnabled
-        let enabledRules = profile.rules.filter(\.isEnabled).count
-        rulesSummaryLabel.stringValue = "\(profile.rules.count) 条规则 · \(enabledRules) 条已启用 · \(profileViewModel.isDirty ? "有未保存修改" : "已保存")"
-        displaysSummaryLabel.stringValue = "当前 \(displaysController.viewModel.currentRows.count) 台 · 历史 \(displaysController.viewModel.historicalRows.count) 条"
         saveButton.title = profileViewModel.isSelectedProfileActive ? "保存并应用" : "保存"
         saveButton.isEnabled = profileViewModel.isDirty
         saveAndActivateButton.isHidden = profileViewModel.isSelectedProfileActive
         saveAndActivateButton.isEnabled = !profileViewModel.isSelectedProfileActive
+        updateSaveStateIndicator(dirty: profileViewModel.isDirty, hasProfile: true)
+    }
+
+    private func updateSaveStateIndicator(dirty: Bool, hasProfile: Bool) {
+        let symbol: String
+        let tint: NSColor
+        let description: String
+        if !hasProfile {
+            symbol = "exclamationmark.circle"
+            tint = InterfaceColors.secondaryText
+            description = "未选择配置档"
+        } else if dirty {
+            symbol = "pencil.circle.fill"
+            tint = InterfaceColors.warning
+            description = "有未保存修改"
+        } else {
+            symbol = "checkmark.circle.fill"
+            tint = InterfaceColors.statusColor(.active)
+            description = "已保存"
+        }
+        saveStateIcon.image = makeSymbolImage(symbol, pointSize: 15, weight: .semibold)
+        saveStateIcon.contentTintColor = tint
+        saveStateIcon.toolTip = description
+        saveStateIcon.setAccessibilityLabel(description)
+        saveStateLabel.stringValue = description
+        saveStateLabel.textColor = dirty ? InterfaceColors.warning : InterfaceColors.secondaryText
     }
 
     func prepareForExternalProfileActivation() -> Bool {
@@ -371,18 +816,93 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
             profileSplit.topAnchor.constraint(equalTo: root.topAnchor),
             profileSplit.bottomAnchor.constraint(equalTo: root.bottomAnchor)
         ])
+        buildSaveFooter()
+        buildSectionTabs()
         buildSummaryView()
-        buildDetailView()
+    }
+
+    private func buildSectionTabs() {
+        sectionTabs.identifier = NSUserInterfaceItemIdentifier("settingsSectionTabs")
+        sectionTabs.target = self
+        sectionTabs.action = #selector(sectionTabChanged(_:))
+        sectionTabs.selectedSegment = 0
+        sectionTabs.segmentStyle = .automatic
+        sectionTabs.setAccessibilityLabel("设置分区")
+        sectionTabs.translatesAutoresizingMaskIntoConstraints = false
+        contentContainer.addSubview(sectionTabs)
+        pageHost.translatesAutoresizingMaskIntoConstraints = false
+        contentContainer.addSubview(pageHost)
+        NSLayoutConstraint.activate([
+            sectionTabs.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor, constant: InterfaceMetrics.space5),
+            sectionTabs.topAnchor.constraint(equalTo: contentContainer.topAnchor, constant: InterfaceMetrics.space3),
+            pageHost.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            pageHost.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            pageHost.topAnchor.constraint(equalTo: sectionTabs.bottomAnchor, constant: InterfaceMetrics.space2),
+            pageHost.bottomAnchor.constraint(equalTo: saveSeparator.topAnchor)
+        ])
+    }
+
+    @objc private func sectionTabChanged(_ sender: NSSegmentedControl) {
+        window?.makeFirstResponder(nil)
+        flushDraftFields()
+        switch sender.selectedSegment {
+        case 1: showDetail(.rules)
+        case 2: showDetail(.displays)
+        default: showSummary(); refresh()
+        }
+    }
+
+    private func buildSaveFooter() {
+        saveSeparator.boxType = .separator
+        saveSeparator.translatesAutoresizingMaskIntoConstraints = false
+        contentContainer.addSubview(saveSeparator)
+        saveFooter.orientation = .horizontal
+        saveFooter.alignment = .centerY
+        saveFooter.spacing = InterfaceMetrics.space2
+        saveFooter.edgeInsets = NSEdgeInsets(top: 10, left: InterfaceMetrics.space5, bottom: 12, right: InterfaceMetrics.space5)
+        saveFooter.translatesAutoresizingMaskIntoConstraints = false
+        saveStateIcon.translatesAutoresizingMaskIntoConstraints = false
+        saveStateIcon.setContentHuggingPriority(.required, for: .horizontal)
+        saveStateLabel.translatesAutoresizingMaskIntoConstraints = false
+        saveStateLabel.setContentHuggingPriority(.required, for: .horizontal)
+        updateSaveStateIndicator(dirty: false, hasProfile: false)
+        saveButton.identifier = NSUserInterfaceItemIdentifier("saveProfileButton")
+        saveButton.image = makeSymbolImage("checkmark.circle.fill", pointSize: 13, weight: .medium)
+        saveButton.imagePosition = .imageLeading
+        saveAndActivateButton.identifier = NSUserInterfaceItemIdentifier("saveAndActivateProfileButton")
+        saveAndActivateButton.image = makeSymbolImage("play.circle.fill", pointSize: 13, weight: .medium)
+        saveAndActivateButton.imagePosition = .imageLeading
+        saveFooter.addArrangedSubview(saveStateIcon)
+        saveFooter.addArrangedSubview(saveStateLabel)
+        saveFooter.addArrangedSubview(makeSpacerView())
+        saveFooter.addArrangedSubview(saveButton)
+        saveFooter.addArrangedSubview(saveAndActivateButton)
+        contentContainer.addSubview(saveFooter)
+        NSLayoutConstraint.activate([
+            saveSeparator.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            saveSeparator.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            saveSeparator.bottomAnchor.constraint(equalTo: saveFooter.topAnchor),
+            saveSeparator.heightAnchor.constraint(equalToConstant: 1),
+            saveFooter.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
+            saveFooter.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
+            saveFooter.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor),
+            saveFooter.heightAnchor.constraint(equalToConstant: 52)
+        ])
+        saveButton.target = self
+        saveButton.action = #selector(saveProfileClicked)
+        saveButton.keyEquivalent = "s"
+        saveButton.keyEquivalentModifierMask = [.command]
+        saveAndActivateButton.target = self
+        saveAndActivateButton.action = #selector(saveAndActivateClicked)
     }
 
     private func buildProfileSidebar() -> NSView {
         let container = NSView()
         container.identifier = NSUserInterfaceItemIdentifier("settingsProfileSidebar")
-        let heading = makeLabel("显示配置档", style: .section)
-        let explanation = makeLabel("选择只会打开草稿，不会激活或操作显示器。", style: .secondary)
-        explanation.maximumNumberOfLines = 3
+        let heading = makeLabel("配置档", style: .section)
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("profile"))
         profileTable.identifier = NSUserInterfaceItemIdentifier("settingsProfileList")
         profileTable.addTableColumn(column)
@@ -390,44 +910,50 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         profileTable.delegate = self
         profileTable.dataSource = self
         profileTable.allowsEmptySelection = false
+        profileTable.backgroundColor = .clear
+        profileTable.selectionHighlightStyle = .regular
+        profileTable.intercellSpacing = NSSize(width: 0, height: 2)
         profileReloadNoticeLabel.identifier = NSUserInterfaceItemIdentifier("profileReloadNotice")
         profileReloadNoticeLabel.maximumNumberOfLines = 6
         scroll.documentView = profileTable
-        let add = NSButton(title: "+", target: self, action: #selector(newProfileClicked))
-        add.toolTip = "新建空白配置档或复制当前草稿的配置档"
-        let duplicate = NSButton(title: "复制", target: self, action: #selector(duplicateProfileClicked))
-        duplicate.identifier = NSUserInterfaceItemIdentifier("duplicateProfileButton")
-        let delete = NSButton(title: "删除", target: self, action: #selector(deleteProfileClicked))
-        delete.identifier = NSUserInterfaceItemIdentifier("deleteProfileButton")
-        delete.contentTintColor = InterfaceColors.destructive
-        let actions = NSStackView(views: [add, duplicate, delete])
-        actions.orientation = .horizontal
-        actions.spacing = InterfaceMetrics.space2
-        let reload = NSButton(title: "重新加载配置档", target: self, action: #selector(reloadProfilesClicked))
+
+        let add = makeTextIconButton(
+            title: "新建",
+            systemName: "plus",
+            target: self,
+            action: #selector(newProfileClicked),
+            controlSize: .small
+        )
+        add.toolTip = "新建配置档…"
+        configureIconButton(deleteProfileButton, systemName: "trash", label: "删除配置档…", tint: InterfaceColors.destructive)
+        deleteProfileButton.identifier = NSUserInterfaceItemIdentifier("deleteProfileButton")
+        deleteProfileButton.target = self
+        deleteProfileButton.action = #selector(deleteProfileClicked)
+        let reload = makeIconButton(systemName: "arrow.clockwise", label: "重新加载配置档", target: self, action: #selector(reloadProfilesClicked))
         reload.identifier = NSUserInterfaceItemIdentifier("reloadProfilesButton")
-        for child in [heading, explanation, scroll, profileReloadNoticeLabel, actions, reload] {
+        let footer = NSStackView(views: [add, deleteProfileButton, makeSpacerView(), reload])
+        footer.orientation = .horizontal
+        footer.alignment = .centerY
+        footer.spacing = InterfaceMetrics.space1
+        for child in [heading, scroll, profileReloadNoticeLabel, footer] {
             child.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(child)
         }
         NSLayoutConstraint.activate([
             container.widthAnchor.constraint(equalToConstant: InterfaceMetrics.profilesListWidth),
             heading.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
-            heading.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
+            heading.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
             heading.topAnchor.constraint(equalTo: container.topAnchor, constant: InterfaceMetrics.space4),
-            explanation.leadingAnchor.constraint(equalTo: heading.leadingAnchor),
-            explanation.trailingAnchor.constraint(equalTo: heading.trailingAnchor),
-            explanation.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: InterfaceMetrics.space1),
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: explanation.bottomAnchor, constant: InterfaceMetrics.space3),
+            scroll.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: InterfaceMetrics.space2),
             scroll.bottomAnchor.constraint(equalTo: profileReloadNoticeLabel.topAnchor, constant: -InterfaceMetrics.space2),
             profileReloadNoticeLabel.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
             profileReloadNoticeLabel.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
-            profileReloadNoticeLabel.bottomAnchor.constraint(equalTo: actions.topAnchor, constant: -InterfaceMetrics.space3),
-            actions.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
-            reload.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
-            reload.topAnchor.constraint(equalTo: actions.bottomAnchor, constant: InterfaceMetrics.space2),
-            reload.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -InterfaceMetrics.space4)
+            profileReloadNoticeLabel.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -InterfaceMetrics.space2),
+            footer.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
+            footer.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
+            footer.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -InterfaceMetrics.space4)
         ])
         return container
     }
@@ -438,102 +964,128 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         summaryDocument.translatesAutoresizingMaskIntoConstraints = false
         summaryStack.orientation = .vertical
         summaryStack.alignment = .centerX
-        summaryStack.spacing = InterfaceMetrics.space4
+        summaryStack.spacing = InterfaceMetrics.space5
         summaryStack.translatesAutoresizingMaskIntoConstraints = false
         summaryDocument.addSubview(summaryStack)
         summaryScroll.documentView = summaryDocument
-        let contentHeight = summaryDocument.heightAnchor.constraint(equalTo: summaryStack.heightAnchor, constant: InterfaceMetrics.space5 * 2)
-        contentHeight.priority = .defaultHigh
+        let contentHeight = summaryDocument.heightAnchor.constraint(equalTo: summaryStack.heightAnchor, constant: InterfaceMetrics.space4 * 2)
+        contentHeight.priority = NSLayoutConstraint.Priority(200)
+        let viewportHeight = summaryDocument.heightAnchor.constraint(equalTo: summaryScroll.contentView.heightAnchor)
+        viewportHeight.priority = .init(750)
         NSLayoutConstraint.activate([
             summaryDocument.widthAnchor.constraint(equalTo: summaryScroll.contentView.widthAnchor),
             summaryDocument.heightAnchor.constraint(greaterThanOrEqualTo: summaryScroll.contentView.heightAnchor),
+            summaryDocument.heightAnchor.constraint(greaterThanOrEqualTo: summaryStack.heightAnchor, constant: InterfaceMetrics.space4 * 2),
             summaryStack.widthAnchor.constraint(equalToConstant: InterfaceMetrics.settingsContentWidth),
             summaryStack.centerXAnchor.constraint(equalTo: summaryDocument.centerXAnchor),
-            summaryStack.topAnchor.constraint(equalTo: summaryDocument.topAnchor, constant: InterfaceMetrics.space5),
+            summaryStack.topAnchor.constraint(equalTo: summaryDocument.topAnchor, constant: InterfaceMetrics.space4),
             summaryStack.leadingAnchor.constraint(greaterThanOrEqualTo: summaryDocument.leadingAnchor, constant: InterfaceMetrics.space5),
             summaryStack.trailingAnchor.constraint(lessThanOrEqualTo: summaryDocument.trailingAnchor, constant: -InterfaceMetrics.space5),
-            summaryStack.bottomAnchor.constraint(lessThanOrEqualTo: summaryDocument.bottomAnchor, constant: -InterfaceMetrics.space5),
+            summaryStack.bottomAnchor.constraint(lessThanOrEqualTo: summaryDocument.bottomAnchor, constant: -InterfaceMetrics.space4),
+            viewportHeight,
             contentHeight
         ])
 
-        let (statusCard, statusContent) = makeCard(identifier: "settingsStatusCard", title: "应用状态", explanation: "状态、手动恢复和暂停作用于当前配置档及整个应用。")
-        statusContent.addArrangedSubview(activeProfileLabel)
-        statusContent.addArrangedSubview(stateLabel)
-        evaluationLabel.maximumNumberOfLines = 3
-        statusContent.addArrangedSubview(evaluationLabel)
-        let statusActions = NSStackView(views: [NSButton(title: "刷新显示器状态", target: self, action: #selector(refreshDisplaysClicked)), pauseButton])
-        statusActions.orientation = .horizontal
-        statusActions.spacing = InterfaceMetrics.space2
-        statusContent.addArrangedSubview(statusActions)
+        let (statusCard, statusContent) = makeCard(
+            identifier: "settingsStatusCard",
+            systemImage: "bolt.circle",
+            title: "状态"
+        )
+        stateIcon.translatesAutoresizingMaskIntoConstraints = false
+        stateIcon.setContentHuggingPriority(.required, for: .horizontal)
+        pauseButton.bezelStyle = .rounded
+        pauseButton.translatesAutoresizingMaskIntoConstraints = false
+        pauseButton.setContentHuggingPriority(.required, for: .horizontal)
+        pauseButton.target = self
+        pauseButton.action = #selector(pauseClicked)
+        let stateRow = NSStackView(views: [stateIcon, stateLabel, makeSpacerView(), pauseButton])
+        stateRow.orientation = .horizontal
+        stateRow.alignment = .centerY
+        stateRow.spacing = InterfaceMetrics.space2
+        statusContent.addArrangedSubview(stateRow)
+        stateRow.widthAnchor.constraint(equalTo: statusContent.widthAnchor).isActive = true
+
         recoverySection.orientation = .vertical
         recoverySection.alignment = .leading
         recoverySection.spacing = InterfaceMetrics.space2
-        recoverySection.addArrangedSubview(makeLabel("需要安全恢复", style: .section))
+        let recoveryHeader = NSStackView(views: [
+            makeSymbolView("exclamationmark.triangle.fill", pointSize: 13, weight: .semibold, tint: InterfaceColors.warning),
+            makeLabel("需要恢复", style: .section)
+        ])
+        recoveryHeader.orientation = .horizontal
+        recoveryHeader.alignment = .centerY
+        recoveryHeader.spacing = InterfaceMetrics.space2
+        recoverySection.addArrangedSubview(recoveryHeader)
+        recoveryNoticeLabel.maximumNumberOfLines = 3
         recoverySection.addArrangedSubview(recoveryNoticeLabel)
+        restoreAllButton.image = makeSymbolImage("arrow.counterclockwise.circle.fill", pointSize: 13, weight: .medium)
+        restoreAllButton.imagePosition = .imageLeading
         recoverySection.addArrangedSubview(restoreAllButton)
         statusContent.addArrangedSubview(recoverySection)
         summaryStack.addArrangedSubview(statusCard)
         statusCard.widthAnchor.constraint(equalTo: summaryStack.widthAnchor).isActive = true
 
-        let (profileCard, profileContent) = makeCard(identifier: "settingsAutomationCard", title: "所选配置档草稿", explanation: "名称、自动化、定时检查和规则一起保存；编辑未激活配置档不会改变当前显示器。")
-        profileCard.identifier = NSUserInterfaceItemIdentifier("settingsAutomationCard")
-        profileContent.addArrangedSubview(selectedProfileLabel)
+        let (profileCard, profileContent) = makeCard(
+            identifier: "settingsAutomationCard",
+            systemImage: "square.stack.3d.up",
+            title: "配置档"
+        )
         profileNameField.identifier = NSUserInterfaceItemIdentifier("profileNameField")
         profileNameField.placeholderString = "配置档名称"
         profileNameField.widthAnchor.constraint(equalToConstant: InterfaceMetrics.controlWidth * 2).isActive = true
-        let nameRow = NSStackView(views: [makeLabel("名称", style: .secondary), profileNameField])
-        nameRow.orientation = .horizontal
-        nameRow.spacing = InterfaceMetrics.space3
-        profileContent.addArrangedSubview(nameRow)
-        let automaticRow = NSStackView(views: [automaticCheckbox])
-        automaticRow.orientation = .horizontal
-        automaticRow.spacing = InterfaceMetrics.space3
-        profileContent.addArrangedSubview(automaticRow)
-        let pollingRow = NSStackView(views: [pollingCheckbox, makeLabel("间隔", style: .secondary), pollingIntervalField, makeLabel("秒", style: .secondary)])
+        automaticCheckbox.target = self
+        automaticCheckbox.action = #selector(automaticChanged)
+        automaticCheckbox.toolTip = "启用自动化"
+        automaticCheckbox.setAccessibilityLabel("启用自动化")
+        pollingCheckbox.toolTip = "启用定时检查"
+        pollingCheckbox.setAccessibilityLabel("启用定时检查")
+        pollingCheckbox.target = self
+        pollingCheckbox.action = #selector(pollingChanged)
+        pollingIntervalField.widthAnchor.constraint(equalToConstant: 64).isActive = true
+        pollingIntervalField.target = self
+        pollingIntervalField.action = #selector(pollingIntervalChanged)
+        let pollingRow = NSStackView(views: [
+            pollingCheckbox,
+            makeLabel("每", style: .secondary),
+            pollingIntervalField,
+            makeLabel("秒", style: .secondary)
+        ])
         pollingRow.orientation = .horizontal
+        pollingRow.alignment = .centerY
         pollingRow.spacing = InterfaceMetrics.space2
-        profileContent.addArrangedSubview(pollingRow)
+        profileContent.addArrangedSubview(formRow(label: "名称", control: profileNameField))
+        profileContent.addArrangedSubview(formRow(label: "自动化", control: automaticCheckbox))
+        profileContent.addArrangedSubview(formRow(label: "定时检查", control: pollingRow))
         summaryStack.addArrangedSubview(profileCard)
         profileCard.widthAnchor.constraint(equalTo: summaryStack.widthAnchor).isActive = true
 
-        let (rulesCard, rulesContent) = makeCard(identifier: "settingsRulesCard", title: "规则", explanation: "规则矩阵编辑所选配置档的同一份草稿。")
-        rulesContent.addArrangedSubview(rulesSummaryLabel)
-        rulesContent.addArrangedSubview(NSButton(title: "编辑规则…", target: self, action: #selector(openRules)))
-        let (displaysCard, displaysContent) = makeCard(identifier: "settingsDisplaysCard", title: "显示器", explanation: "当前状态、恢复与历史记录属于整个应用。")
-        displaysContent.addArrangedSubview(displaysSummaryLabel)
-        displaysContent.addArrangedSubview(NSButton(title: "管理显示器…", target: self, action: #selector(openDisplays)))
-        let resourceCards = NSStackView(views: [rulesCard, displaysCard])
-        resourceCards.orientation = .horizontal
-        resourceCards.alignment = .top
-        resourceCards.distribution = .fillEqually
-        resourceCards.spacing = InterfaceMetrics.space4
-        rulesCard.heightAnchor.constraint(equalTo: displaysCard.heightAnchor).isActive = true
-        summaryStack.addArrangedSubview(resourceCards)
-        resourceCards.widthAnchor.constraint(equalTo: summaryStack.widthAnchor).isActive = true
-
-        let (applicationCard, applicationContent) = makeCard(identifier: "settingsApplicationCard", title: "应用快捷键", explanation: "切换内置显示器的全局快捷键独立于所有显示配置档。")
-        let shortcutRow = NSStackView(views: [shortcutRecorder, resetShortcutButton])
+        let (applicationCard, applicationContent) = makeCard(
+            identifier: "settingsApplicationCard",
+            systemImage: "keyboard",
+            title: "快捷键"
+        )
+        configureIconButton(resetShortcutButton, systemName: "arrow.counterclockwise", label: "恢复默认快捷键")
+        resetShortcutButton.target = self
+        resetShortcutButton.action = #selector(resetShortcutClicked)
+        shortcutRecorder.target = self
+        shortcutRecorder.action = #selector(startShortcutRecording)
+        shortcutRecorder.onShortcutRecorded = { [weak self] shortcut in self?.recordShortcut(shortcut) }
+        shortcutRecorder.onInvalidInput = { [weak self] message in self?.shortcutRecorder.toolTip = message }
+        shortcutRecorder.widthAnchor.constraint(equalToConstant: InterfaceMetrics.controlWidth).isActive = true
+        let shortcutRow = NSStackView(views: [
+            makeLabel("切换内置显示器", style: .body),
+            makeSpacerView(),
+            shortcutRecorder,
+            resetShortcutButton
+        ])
         shortcutRow.orientation = .horizontal
+        shortcutRow.alignment = .centerY
         shortcutRow.spacing = InterfaceMetrics.space2
         applicationContent.addArrangedSubview(shortcutRow)
+        shortcutRow.widthAnchor.constraint(equalTo: applicationContent.widthAnchor).isActive = true
         summaryStack.addArrangedSubview(applicationCard)
         applicationCard.widthAnchor.constraint(equalTo: summaryStack.widthAnchor).isActive = true
 
-        saveButton.identifier = NSUserInterfaceItemIdentifier("saveProfileButton")
-        saveAndActivateButton.identifier = NSUserInterfaceItemIdentifier("saveAndActivateProfileButton")
-        let saveActions = NSStackView(views: [saveButton, saveAndActivateButton])
-        saveActions.orientation = .horizontal
-        saveActions.spacing = InterfaceMetrics.space2
-        summaryStack.addArrangedSubview(saveActions)
-
-        automaticCheckbox.target = self
-        automaticCheckbox.action = #selector(automaticChanged)
-        pauseButton.target = self
-        pauseButton.action = #selector(pauseClicked)
-        pollingCheckbox.target = self
-        pollingCheckbox.action = #selector(pollingChanged)
-        pollingIntervalField.target = self
-        pollingIntervalField.action = #selector(pollingIntervalChanged)
         profileNameField.target = self
         profileNameField.action = #selector(profileNameChanged)
         let formatter = NumberFormatter()
@@ -541,58 +1093,29 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         formatter.maximum = 3600
         formatter.allowsFloats = true
         pollingIntervalField.formatter = formatter
-        shortcutRecorder.target = self
-        shortcutRecorder.action = #selector(startShortcutRecording)
-        shortcutRecorder.onShortcutRecorded = { [weak self] shortcut in self?.recordShortcut(shortcut) }
-        shortcutRecorder.onInvalidInput = { [weak self] message in self?.shortcutRecorder.toolTip = message }
-        resetShortcutButton.target = self
-        resetShortcutButton.action = #selector(resetShortcutClicked)
         restoreAllButton.target = self
         restoreAllButton.action = #selector(restoreAllClicked)
-        saveButton.target = self
-        saveButton.action = #selector(saveProfileClicked)
-        saveButton.keyEquivalent = "\r"
-        saveAndActivateButton.target = self
-        saveAndActivateButton.action = #selector(saveAndActivateClicked)
-        pollingIntervalField.widthAnchor.constraint(equalToConstant: InterfaceMetrics.compactControlWidth).isActive = true
-        shortcutRecorder.widthAnchor.constraint(equalToConstant: InterfaceMetrics.controlWidth).isActive = true
     }
 
-    private func buildDetailView() {
-        let backButton = NSButton(
-            image: NSImage(systemSymbolName: "chevron.left", accessibilityDescription: "返回配置档") ?? NSImage(),
-            target: self,
-            action: #selector(backToSummary)
-        )
-        backButton.isBordered = false
-        backButton.imagePosition = .imageOnly
-        backButton.contentTintColor = .controlAccentColor
-        backButton.setAccessibilityLabel("返回配置档")
-        let header = NSStackView(views: [backButton, detailTitleLabel])
-        header.orientation = .horizontal
-        header.alignment = .centerY
-        header.spacing = InterfaceMetrics.space4
-        header.translatesAutoresizingMaskIntoConstraints = false
-        detailHost.translatesAutoresizingMaskIntoConstraints = false
-        detailView.addSubview(header)
-        detailView.addSubview(detailHost)
-        NSLayoutConstraint.activate([
-            header.leadingAnchor.constraint(equalTo: detailView.leadingAnchor, constant: InterfaceMetrics.space5),
-            header.trailingAnchor.constraint(lessThanOrEqualTo: detailView.trailingAnchor, constant: -InterfaceMetrics.space5),
-            header.topAnchor.constraint(equalTo: detailView.topAnchor, constant: InterfaceMetrics.space4),
-            detailHost.leadingAnchor.constraint(equalTo: detailView.leadingAnchor),
-            detailHost.trailingAnchor.constraint(equalTo: detailView.trailingAnchor),
-            detailHost.topAnchor.constraint(equalTo: header.bottomAnchor, constant: InterfaceMetrics.space4),
-            detailHost.bottomAnchor.constraint(equalTo: detailView.bottomAnchor)
-        ])
+    private func formRow(label: String, control: NSView) -> NSView {
+        let caption = makeLabel(label, style: .secondary)
+        caption.alignment = .right
+        caption.translatesAutoresizingMaskIntoConstraints = false
+        caption.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        let row = NSStackView(views: [caption, control])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = InterfaceMetrics.space3
+        row.translatesAutoresizingMaskIntoConstraints = false
+        return row
     }
 
-    private func makeCard(identifier: String, title: String, explanation: String?) -> (NSBox, NSStackView) {
+    private func makeCard(identifier: String, systemImage: String, title: String) -> (NSBox, NSStackView) {
         let card = NSBox()
         card.identifier = NSUserInterfaceItemIdentifier(identifier)
         card.boxType = .custom
         card.borderWidth = 1
-        card.cornerRadius = InterfaceMetrics.space2
+        card.cornerRadius = 10
         card.fillColor = .controlBackgroundColor
         card.borderColor = .separatorColor
         card.titlePosition = .noTitle
@@ -601,21 +1124,27 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         content.orientation = .vertical
         content.alignment = .leading
         content.spacing = InterfaceMetrics.space3
-        content.addArrangedSubview(makeLabel(title, style: .section))
-        if let explanation { content.addArrangedSubview(makeLabel(explanation, style: .secondary)) }
+        let header = NSStackView(views: [
+            makeSymbolView(systemImage, pointSize: 13, weight: .semibold, tint: .controlAccentColor),
+            makeLabel(title, style: .section)
+        ])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = InterfaceMetrics.space2
+        content.addArrangedSubview(header)
         card.contentView = content
         return (card, content)
     }
 
     private func installContent(_ view: NSView) {
-        for subview in contentContainer.subviews { subview.removeFromSuperview() }
+        for subview in pageHost.subviews { subview.removeFromSuperview() }
         view.translatesAutoresizingMaskIntoConstraints = false
-        contentContainer.addSubview(view)
+        pageHost.addSubview(view)
         NSLayoutConstraint.activate([
-            view.leadingAnchor.constraint(equalTo: contentContainer.leadingAnchor),
-            view.trailingAnchor.constraint(equalTo: contentContainer.trailingAnchor),
-            view.topAnchor.constraint(equalTo: contentContainer.topAnchor),
-            view.bottomAnchor.constraint(equalTo: contentContainer.bottomAnchor)
+            view.leadingAnchor.constraint(equalTo: pageHost.leadingAnchor),
+            view.trailingAnchor.constraint(equalTo: pageHost.trailingAnchor),
+            view.topAnchor.constraint(equalTo: pageHost.topAnchor),
+            view.bottomAnchor.constraint(equalTo: pageHost.bottomAnchor)
         ])
     }
 
@@ -627,9 +1156,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
     func numberOfRows(in tableView: NSTableView) -> Int { profileEntries.count }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        guard profileEntries.indices.contains(row) else { return InterfaceMetrics.space6 }
-        if case .invalid = profileEntries[row] { return InterfaceMetrics.space6 * 3 }
-        return InterfaceMetrics.space6 + InterfaceMetrics.space2
+        guard profileEntries.indices.contains(row) else { return 40 }
+        if case .invalid = profileEntries[row] { return 88 }
+        return 40
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
@@ -638,34 +1167,54 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         return false
     }
 
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        DisplayTableRowView()
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard profileEntries.indices.contains(row) else { return nil }
         switch profileEntries[row] {
         case .profile(let profile):
-            let title = makeLabel(profile.name)
+            let isActive = profile.id == profileViewModel.activeProfileID
+            let title = makeLabel(profile.name, style: .body)
             title.lineBreakMode = .byTruncatingTail
             title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            let indicator = makeLabel(profile.id == profileViewModel.activeProfileID ? "当前" : "", style: .secondary)
-            indicator.textColor = profile.id == profileViewModel.activeProfileID ? NSColor.controlAccentColor : InterfaceColors.secondaryText
-            let stack = NSStackView(views: [title, indicator])
+            var views: [NSView] = [title, makeSpacerView()]
+            if isActive {
+                let activeIcon = makeSymbolView("checkmark.circle.fill", pointSize: 14, weight: .semibold, tint: .controlAccentColor)
+                activeIcon.toolTip = "当前配置档"
+                activeIcon.setAccessibilityLabel("当前配置档")
+                views.append(activeIcon)
+            }
+            let stack = NSStackView(views: views)
             stack.orientation = .horizontal
+            stack.alignment = .centerY
             stack.spacing = InterfaceMetrics.space2
+            stack.edgeInsets = NSEdgeInsets(top: 2, left: 8, bottom: 2, right: 8)
             return stack
         case .invalid(let invalid):
+            let icon = makeSymbolView("exclamationmark.triangle.fill", pointSize: 14, weight: .semibold, tint: InterfaceColors.destructive)
             let title = makeLabel("错误配置档 · \(invalid.profileName ?? invalid.fileName)", style: .section)
             title.textColor = InterfaceColors.destructive
-            let detail = makeLabel("\(invalid.fileName)：\(invalid.errorDescription)", style: .secondary)
+            title.lineBreakMode = .byTruncatingTail
+            let titleRow = NSStackView(views: [icon, title])
+            titleRow.orientation = .horizontal
+            titleRow.alignment = .centerY
+            titleRow.spacing = InterfaceMetrics.space2
+            let detail = makeLabel(invalid.errorDescription, style: .secondary)
             detail.maximumNumberOfLines = 2
-            let restore = InvalidProfileButton(title: "从上次可用版本恢复", target: self, action: #selector(restoreInvalidProfile(_:)))
+            detail.toolTip = invalid.fileName
+            let restore = InvalidProfileButton(title: "", target: self, action: #selector(restoreInvalidProfile(_:)))
+            configureIconButton(restore, systemName: "arrow.counterclockwise", label: "从上次可用版本恢复")
             restore.invalidProfile = invalid
             restore.isHidden = invalid.profileID == nil
-            let remove = InvalidProfileButton(title: "移除此错误文件…", target: self, action: #selector(removeInvalidProfile(_:)))
+            let remove = InvalidProfileButton(title: "", target: self, action: #selector(removeInvalidProfile(_:)))
+            configureIconButton(remove, systemName: "trash", label: "移除此错误文件…", tint: InterfaceColors.destructive)
             remove.invalidProfile = invalid
-            remove.contentTintColor = InterfaceColors.destructive
             let actions = NSStackView(views: [restore, remove])
             actions.orientation = .horizontal
-            actions.spacing = InterfaceMetrics.space2
-            let stack = NSStackView(views: [title, detail, actions])
+            actions.spacing = InterfaceMetrics.space1
+            let stack = NSStackView(views: [titleRow, detail, actions])
             stack.orientation = .vertical
             stack.alignment = .leading
             stack.spacing = InterfaceMetrics.space1
@@ -801,13 +1350,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         } catch { showPresentationError(error, message: "无法新建配置档", in: window) }
     }
 
-    @objc private func duplicateProfileClicked() {
-        guard let profile = profileViewModel.draftProfile, resolveDirtyDraft(reason: "复制配置档前") else { return }
-        guard let answer = askProfileName(message: "复制“\(profile.name)”", suggestion: suggestedProfileName("\(profile.name) 副本"), firstButton: "复制") else { return }
-        do { _ = try profileViewModel.duplicateSelectedProfile(named: answer.0); showSummary(); refresh() }
-        catch { showPresentationError(error, message: "无法复制配置档", in: window) }
-    }
-
     @objc private func deleteProfileClicked() {
         _ = deleteSelectedProfile()
     }
@@ -941,7 +1483,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
         }
         refresh()
     }
-    @objc private func refreshDisplaysClicked() { do { try viewModel.refresh() } catch { showPresentationError(error, in: window) }; refresh() }
     @objc private func restoreAllClicked() { runDisplayRecoveryFlow(runtime: viewModel.runtime, in: window); refresh() }
     @objc private func saveProfileClicked() {
         flushDraftFields()
@@ -964,20 +1505,36 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTa
 }
 
 private final class TargetPopUpButton: NSPopUpButton { var representedTargets: [DisplayTarget] = [] }
-private final class ActionPopUpButton: NSPopUpButton { var representedTarget: DisplayTarget? }
+private final class ActionSegmentedControl: NSSegmentedControl { var representedTarget: DisplayTarget? }
+private final class RuleListSwitch: ColoredSwitch { var ruleID: UUID? }
 
 final class RulesPageViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     let viewModel: ProfileManagementViewModel
     private let tableView = NSTableView()
     private let editorStack = FlippedStackView()
-    private let previewLabel = makeLabel("尚未预览。预览不会更改配置或显示器状态。", style: .secondary)
-    private let previewButton = NSButton(title: "预览", target: nil, action: nil)
-    private let restoreButton = NSButton(title: "恢复两条默认规则…", target: nil, action: nil)
-    private let duplicateButton = NSButton(title: "复制", target: nil, action: nil)
-    private let deleteButton = NSButton(title: "删除", target: nil, action: nil)
+    private let previewLabel = makeLabel("", style: .secondary)
+    private let previewButton = makeTextIconButton(title: "预览", systemName: "eye", target: nil, action: nil)
+    private let restoreButton = makeTextIconButton(title: "恢复默认规则…", systemName: "arrow.counterclockwise", target: nil, action: nil, tint: InterfaceColors.destructive)
+    private let duplicateButton = makeTextIconButton(title: "复制", systemName: "doc.on.doc", target: nil, action: nil, controlSize: .small)
+    private let deleteButton = makeTextIconButton(title: "删除", systemName: "trash", target: nil, action: nil, tint: InterfaceColors.destructive, controlSize: .small)
     private let pasteboardType = NSPasteboard.PasteboardType("com.anhoder.display-steward.rule-row")
 
-    init(viewModel: ProfileManagementViewModel) { self.viewModel = viewModel; super.init(nibName: nil, bundle: nil) }
+    init(viewModel: ProfileManagementViewModel) {
+        self.viewModel = viewModel
+        super.init(nibName: nil, bundle: nil)
+        previewButton.toolTip = "预览规则效果"
+        previewButton.target = self
+        previewButton.action = #selector(previewRules)
+        restoreButton.toolTip = "恢复两条默认规则到草稿"
+        restoreButton.target = self
+        restoreButton.action = #selector(restoreDefaults)
+        duplicateButton.toolTip = "复制所选规则"
+        duplicateButton.target = self
+        duplicateButton.action = #selector(duplicateRule)
+        deleteButton.toolTip = "删除所选规则"
+        deleteButton.target = self
+        deleteButton.action = #selector(deleteRule)
+    }
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func loadView() {
@@ -1002,43 +1559,52 @@ final class RulesPageViewController: NSViewController, NSTableViewDataSource, NS
     }
     private func buildRuleList() -> NSView {
         let container = NSView()
-        let title = makeLabel("规则顺序", style: .section)
-        let subtitle = makeLabel("优先级从上到下；拖动可重新排序。", style: .secondary)
+        let addButton = makeTextIconButton(
+            title: "新建",
+            systemName: "plus",
+            target: self,
+            action: #selector(addRule),
+            controlSize: .small
+        )
+        addButton.toolTip = "新建规则"
+        let titleRow = NSStackView(views: [makeLabel("规则", style: .section), makeSpacerView(), addButton])
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = InterfaceMetrics.space2
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("rule"))
         tableView.addTableColumn(column)
         tableView.headerView = nil
-        tableView.rowHeight = InterfaceMetrics.space6
+        tableView.backgroundColor = .clear
+        tableView.selectionHighlightStyle = .regular
+        tableView.intercellSpacing = NSSize(width: 0, height: 2)
         tableView.delegate = self
         tableView.dataSource = self
         tableView.allowsEmptySelection = true
         tableView.registerForDraggedTypes([pasteboardType])
+        tableView.toolTip = "拖动规则调整顺序"
         scroll.documentView = tableView
-        let addButton = NSButton(title: "+", target: self, action: #selector(addRule))
-        addButton.toolTip = "新建规则"
-        duplicateButton.target = self
-        duplicateButton.action = #selector(duplicateRule)
-        deleteButton.target = self
-        deleteButton.action = #selector(deleteRule)
-        deleteButton.contentTintColor = InterfaceColors.destructive
-        let footer = NSStackView(views: [addButton, duplicateButton, deleteButton])
+        let footer = NSStackView(views: [duplicateButton, deleteButton, makeSpacerView()])
         footer.orientation = .horizontal
-        footer.spacing = InterfaceMetrics.space2
-        for child in [title, subtitle, scroll, footer] { child.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(child) }
+        footer.alignment = .centerY
+        footer.spacing = InterfaceMetrics.space1
+        for child in [titleRow, scroll, footer] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(child)
+        }
         NSLayoutConstraint.activate([
             container.widthAnchor.constraint(equalToConstant: InterfaceMetrics.rulesListWidth),
-            title.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
-            title.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
-            title.topAnchor.constraint(equalTo: container.topAnchor, constant: InterfaceMetrics.space4),
-            subtitle.leadingAnchor.constraint(equalTo: title.leadingAnchor),
-            subtitle.trailingAnchor.constraint(equalTo: title.trailingAnchor),
-            subtitle.topAnchor.constraint(equalTo: title.bottomAnchor, constant: InterfaceMetrics.space1),
+            titleRow.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
+            titleRow.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
+            titleRow.topAnchor.constraint(equalTo: container.topAnchor, constant: InterfaceMetrics.space4),
             scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            scroll.topAnchor.constraint(equalTo: subtitle.bottomAnchor, constant: InterfaceMetrics.space3),
-            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -InterfaceMetrics.space3),
+            scroll.topAnchor.constraint(equalTo: titleRow.bottomAnchor, constant: InterfaceMetrics.space2),
+            scroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -InterfaceMetrics.space2),
             footer.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
+            footer.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
             footer.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -InterfaceMetrics.space4)
         ])
         return container
@@ -1064,29 +1630,65 @@ final class RulesPageViewController: NSViewController, NSTableViewDataSource, NS
         duplicateButton.isEnabled = viewModel.selectedRule != nil
         deleteButton.isEnabled = viewModel.selectedRule != nil
         guard let rule = viewModel.selectedRule else {
-            editorStack.addArrangedSubview(makeLabel("没有规则", style: .title))
-            editorStack.addArrangedSubview(makeLabel("所选配置档可以保留空规则列表。返回配置档保存前不会写入；也可以新建规则或恢复两条默认规则到同一草稿。", style: .secondary))
-            addEditorFooter(); return
+            let emptyRow = NSStackView(views: [
+                makeSymbolView("tray", pointSize: 16, weight: .semibold, tint: InterfaceColors.secondaryText),
+                makeLabel("没有规则", style: .title)
+            ])
+            emptyRow.orientation = .horizontal
+            emptyRow.alignment = .centerY
+            emptyRow.spacing = InterfaceMetrics.space2
+            editorStack.addArrangedSubview(emptyRow)
+            addEditorFooter()
+            return
         }
-        editorStack.addArrangedSubview(makeLabel("编辑规则", style: .title))
         let nameField = NSTextField(string: rule.name)
         nameField.identifier = NSUserInterfaceItemIdentifier("ruleName")
         nameField.delegate = self
         nameField.placeholderString = "规则名称"
         nameField.widthAnchor.constraint(equalToConstant: InterfaceMetrics.controlWidth * 2).isActive = true
-        let enabled = NSButton(checkboxWithTitle: "启用此规则", target: self, action: #selector(selectedRuleEnabledChanged))
+        let enabled = ColoredSwitch()
+        enabled.controlSize = .small
         enabled.state = rule.isEnabled ? .on : .off
-        let nameRow = NSStackView(views: [makeLabel("名称", style: .secondary), nameField, enabled])
+        enabled.target = self
+        enabled.action = #selector(selectedRuleEnabledChanged(_:))
+        enabled.toolTip = "启用此规则"
+        enabled.setAccessibilityLabel("启用此规则")
+        nameField.setAccessibilityLabel("规则名称")
+        let nameRow = NSStackView(views: [
+            nameField,
+            makeSpacerView(),
+            enabled
+        ])
         nameRow.orientation = .horizontal
-        nameRow.spacing = InterfaceMetrics.space3
+        nameRow.alignment = .centerY
+        nameRow.spacing = InterfaceMetrics.space2
         editorStack.addArrangedSubview(nameRow)
-        editorStack.addArrangedSubview(sectionHeader(title: "条件（同时满足）", buttonTitle: "添加条件", action: #selector(addCondition)))
-        for (index, condition) in rule.conditions.enumerated() { editorStack.addArrangedSubview(conditionRow(condition, index: index, count: rule.conditions.count)) }
-        editorStack.addArrangedSubview(makeLabel("显示器操作", style: .section))
-        editorStack.addArrangedSubview(makeLabel("矩阵包含当前与历史显示器。不处理表示这条规则对该显示器没有意见。", style: .secondary))
+        let addCondition = makeTextIconButton(
+            title: "添加条件",
+            systemName: "plus",
+            target: self,
+            action: #selector(addCondition),
+            controlSize: .small
+        )
+        let conditionsHeader = NSStackView(views: [makeLabel("条件", style: .section), makeSpacerView(), addCondition])
+        conditionsHeader.orientation = .horizontal
+        conditionsHeader.alignment = .centerY
+        conditionsHeader.spacing = InterfaceMetrics.space2
+        editorStack.addArrangedSubview(conditionsHeader)
+        for (index, condition) in rule.conditions.enumerated() {
+            editorStack.addArrangedSubview(conditionRow(condition, index: index, count: rule.conditions.count))
+        }
+        let actionsTitle = makeLabel("显示器操作", style: .section)
+        actionsTitle.toolTip = "不处理表示这条规则不控制该显示器。"
+        let actionsHeader = NSStackView(views: [actionsTitle])
+        actionsHeader.orientation = .horizontal
+        actionsHeader.alignment = .centerY
+        editorStack.addArrangedSubview(actionsHeader)
         let options = viewModel.targetOptions()
         if options.isEmpty {
-            editorStack.addArrangedSubview(makeLabel("没有可靠的显示器目标。连接显示器并刷新后才能保存包含规则的配置。", style: .secondary))
+            let empty = makeLabel("没有可靠的显示器目标。连接显示器并刷新后才能保存包含规则的配置。", style: .secondary)
+            empty.maximumNumberOfLines = 2
+            editorStack.addArrangedSubview(empty)
         } else {
             for option in options {
                 let action = rule.actions.first(where: { $0.target == option.target })?.action ?? .noAction
@@ -1095,55 +1697,79 @@ final class RulesPageViewController: NSViewController, NSTableViewDataSource, NS
         }
         addEditorFooter()
     }
-    private func sectionHeader(title: String, buttonTitle: String, action: Selector) -> NSView {
-        let row = NSStackView(views: [makeLabel(title, style: .section), NSButton(title: buttonTitle, target: self, action: action)])
-        row.orientation = .horizontal
-        row.spacing = InterfaceMetrics.space3
-        return row
-    }
+
     private func conditionRow(_ condition: RuleCondition, index: Int, count: Int) -> NSView {
-        let row = NSStackView()
-        row.orientation = .horizontal
-        row.alignment = .centerY
-        row.spacing = InterfaceMetrics.space2
+        let container = NSStackView()
+        container.orientation = .vertical
+        container.alignment = .leading
+        container.spacing = 6
         let kindPopup = NSPopUpButton()
         kindPopup.addItems(withTitles: RuleConditionKind.allCases.map(\.presentationName))
         kindPopup.selectItem(at: kindIndex(condition))
         kindPopup.tag = index
         kindPopup.target = self
         kindPopup.action = #selector(conditionKindChanged(_:))
-        row.addArrangedSubview(kindPopup)
+        let remove = makeTextIconButton(
+            title: "移除",
+            systemName: "minus.circle",
+            target: self,
+            action: #selector(removeCondition(_:)),
+            tint: InterfaceColors.destructive,
+            controlSize: .small
+        )
+        remove.isBordered = false
+        remove.tag = index
+        remove.isEnabled = count > 1
+        let topRow = NSStackView(views: [kindPopup, remove])
+        topRow.orientation = .horizontal
+        topRow.alignment = .centerY
+        topRow.spacing = InterfaceMetrics.space2
+        container.addArrangedSubview(topRow)
+
         switch condition {
         case .always:
-            row.addArrangedSubview(makeLabel("不添加其他限制", style: .secondary))
+            break
         case .count(let value):
+            let detailRow = NSStackView()
+            detailRow.orientation = .horizontal
+            detailRow.alignment = .centerY
+            detailRow.spacing = InterfaceMetrics.space2
             let kind = NSPopUpButton()
             kind.addItems(withTitles: [DisplayCountKind.online, .active].map(\.presentationName))
             kind.selectItem(at: value.kind == .online ? 0 : 1)
-            kind.tag = index; kind.target = self; kind.action = #selector(countKindChanged(_:)); row.addArrangedSubview(kind)
+            kind.tag = index; kind.target = self; kind.action = #selector(countKindChanged(_:)); detailRow.addArrangedSubview(kind)
             let scope = NSPopUpButton()
             scope.addItems(withTitles: [DisplayCountScope.all, .external].map(\.presentationName))
             scope.selectItem(at: value.scope == .all ? 0 : 1)
-            scope.tag = index; scope.target = self; scope.action = #selector(countScopeChanged(_:)); row.addArrangedSubview(scope)
+            scope.tag = index; scope.target = self; scope.action = #selector(countScopeChanged(_:)); detailRow.addArrangedSubview(scope)
             let comparison = NSPopUpButton()
             let operators: [CountComparisonOperator] = [.equal, .greaterThan, .greaterThanOrEqual, .lessThan, .lessThanOrEqual]
             comparison.addItems(withTitles: operators.map(\.presentationName))
             comparison.selectItem(at: operators.firstIndex(of: value.comparison) ?? 0)
-            comparison.tag = index; comparison.target = self; comparison.action = #selector(countComparisonChanged(_:)); row.addArrangedSubview(comparison)
+            comparison.tag = index; comparison.target = self; comparison.action = #selector(countComparisonChanged(_:)); detailRow.addArrangedSubview(comparison)
             let field = NSTextField(string: String(value.value))
             field.tag = index; field.target = self; field.action = #selector(countValueChanged(_:)); field.alignment = .right
-            field.widthAnchor.constraint(equalToConstant: InterfaceMetrics.compactControlWidth).isActive = true
-            row.addArrangedSubview(field)
-        case .exactState(let identity, let state): addTargetStateControls(to: row, index: index, selected: .exact(identity), state: state, exactOnly: true)
-        case .familyState(let family, let state): addTargetStateControls(to: row, index: index, selected: .family(family), state: state, exactOnly: false)
+            field.widthAnchor.constraint(equalToConstant: 64).isActive = true
+            detailRow.addArrangedSubview(field)
+            container.addArrangedSubview(detailRow)
+        case .exactState(let identity, let state):
+            let detailRow = NSStackView()
+            detailRow.orientation = .horizontal
+            detailRow.alignment = .centerY
+            detailRow.spacing = InterfaceMetrics.space2
+            addTargetStateControls(to: detailRow, index: index, selected: .exact(identity), state: state, exactOnly: true)
+            container.addArrangedSubview(detailRow)
+        case .familyState(let family, let state):
+            let detailRow = NSStackView()
+            detailRow.orientation = .horizontal
+            detailRow.alignment = .centerY
+            detailRow.spacing = InterfaceMetrics.space2
+            addTargetStateControls(to: detailRow, index: index, selected: .family(family), state: state, exactOnly: false)
+            container.addArrangedSubview(detailRow)
         }
-        let remove = NSButton(title: "移除", target: self, action: #selector(removeCondition(_:)))
-        remove.tag = index
-        remove.isEnabled = count > 1
-        remove.contentTintColor = InterfaceColors.destructive
-        row.addArrangedSubview(remove)
-        return row
+        return container
     }
+
     private func addTargetStateControls(to row: NSStackView, index: Int, selected: DisplayTarget, state: ObservableDisplayState, exactOnly: Bool) {
         let popup = TargetPopUpButton()
         var targets: [DisplayTarget]
@@ -1168,44 +1794,104 @@ final class RulesPageViewController: NSViewController, NSTableViewDataSource, NS
         statePopup.selectItem(at: states.firstIndex(of: state) ?? 0)
         statePopup.tag = index; statePopup.target = self; statePopup.action = #selector(conditionStateChanged(_:)); row.addArrangedSubview(statePopup)
     }
+
     private func actionRow(option: RuleDisplayOption, action: DisplayAction) -> NSView {
         let title = makeLabel(option.title, style: .body)
         title.toolTip = PresentationText.targetName(option.target)
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         title.widthAnchor.constraint(greaterThanOrEqualToConstant: InterfaceMetrics.controlWidth).isActive = true
-        let popup = ActionPopUpButton()
-        let actions: [DisplayAction] = [.noAction, .enable, .disable]
-        popup.addItems(withTitles: actions.map(\.presentationName))
-        popup.selectItem(at: actions.firstIndex(of: action) ?? 0)
-        popup.representedTarget = option.target; popup.target = self; popup.action = #selector(actionChanged(_:))
-        let targetScope: String
-        switch option.target {
-        case .exact: targetScope = option.state?.presentationName ?? "仅历史配置"
-        case .family: targetScope = "同系列全部"
+        let scopeIcon = makeSymbolView(option.isBuiltIn ? "laptopcomputer" : "display", pointSize: 13, weight: .regular)
+        scopeIcon.toolTip = option.isBuiltIn ? "内置显示器" : "外接显示器"
+        var views: [NSView] = [scopeIcon, title]
+        if let state = option.state {
+            let dot = StatusDotView(tone: statusTone(for: state), diameter: 8, accessibilityLabel: state.presentationName)
+            dot.toolTip = state.presentationName
+            views.append(dot)
         }
-        let row = NSStackView(views: [title, makeLabel(option.isBuiltIn ? "内置" : "外接", style: .secondary), makeLabel(targetScope, style: .secondary), popup])
-        row.orientation = .horizontal; row.spacing = InterfaceMetrics.space3
+        let segmented = ActionSegmentedControl()
+        segmented.segmentCount = 3
+        segmented.trackingMode = .selectOne
+        segmented.segmentStyle = .rounded
+        segmented.controlSize = .small
+        let actions: [DisplayAction] = [.noAction, .enable, .disable]
+        let labels = ["不处理", "开启", "关闭"]
+        for index in actions.indices {
+            segmented.setLabel(labels[index], forSegment: index)
+            segmented.setToolTip(labels[index], forSegment: index)
+            segmented.setWidth(52, forSegment: index)
+        }
+        segmented.selectedSegment = actions.firstIndex(of: action) ?? 0
+        segmented.toolTip = "不处理 / 开启 / 关闭"
+        segmented.setAccessibilityLabel("\(option.title) 的操作：\(labels[actions.firstIndex(of: action) ?? 0])")
+        segmented.representedTarget = option.target
+        segmented.target = self
+        segmented.action = #selector(actionChanged(_:))
+        views.append(segmented)
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = InterfaceMetrics.space2
         return row
     }
+
+    private func statusTone(for state: ObservableDisplayState) -> DisplayStatusTone {
+        switch state {
+        case .active: return .active
+        case .online: return .online
+        case .disabledByThisAppConnectionUnknown: return .warning
+        case .notObserved: return .historical
+        }
+    }
+
     private func addEditorFooter() {
         previewLabel.maximumNumberOfLines = 4
-        previewLabel.stringValue = viewModel.lastPreview.map(PresentationText.previewSummary) ?? "尚未预览。预览只读取当前快照，不会保存配置或更改显示器状态。"
-        editorStack.addArrangedSubview(previewLabel)
-        editorStack.addArrangedSubview(makeLabel("规则与名称、自动化和定时检查属于同一配置档草稿；请返回配置档统一保存。", style: .secondary))
-        restoreButton.target = self; restoreButton.action = #selector(restoreDefaults); restoreButton.contentTintColor = InterfaceColors.destructive
-        previewButton.target = self; previewButton.action = #selector(previewRules)
-        let buttons = NSStackView(views: [restoreButton, previewButton]); buttons.orientation = .horizontal; buttons.spacing = InterfaceMetrics.space2
+        previewLabel.preferredMaxLayoutWidth = InterfaceMetrics.editorMinimumWidth - InterfaceMetrics.space5 * 2
+        previewLabel.stringValue = viewModel.lastPreview.map(PresentationText.previewSummary) ?? ""
+        if let preview = viewModel.lastPreview {
+            previewLabel.stringValue = PresentationText.previewSummary(preview)
+            let previewRow = NSStackView(views: [
+                makeSymbolView("info.circle", pointSize: 12, weight: .regular),
+                previewLabel
+            ])
+            previewRow.orientation = .horizontal
+            previewRow.alignment = .firstBaseline
+            previewRow.spacing = InterfaceMetrics.space1
+            editorStack.addArrangedSubview(previewRow)
+        }
+        let buttons = NSStackView(views: [previewButton, restoreButton])
+        buttons.orientation = .horizontal
+        buttons.alignment = .centerY
+        buttons.spacing = InterfaceMetrics.space2
         editorStack.addArrangedSubview(buttons)
     }
     func numberOfRows(in tableView: NSTableView) -> Int { viewModel.draftConfiguration.rules.count }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { 40 }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        DisplayTableRowView()
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard viewModel.draftConfiguration.rules.indices.contains(row) else { return nil }
         let rule = viewModel.draftConfiguration.rules[row]
-        let checkbox = NSButton(checkboxWithTitle: "", target: self, action: #selector(ruleListEnabledChanged(_:)))
-        checkbox.state = rule.isEnabled ? .on : .off; checkbox.tag = row
-        let label = makeLabel(rule.name, style: .body); label.lineBreakMode = .byTruncatingTail
-        let stack = NSStackView(views: [checkbox, label, makeLabel("P\(rule.priority)", style: .secondary)]); stack.orientation = .horizontal; stack.spacing = InterfaceMetrics.space2
+        let dragIcon = makeSymbolView("line.3.horizontal", pointSize: 12, weight: .regular)
+        dragIcon.toolTip = "拖动重新排序"
+        let label = makeLabel(rule.name, style: .body)
+        label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let toggle = RuleListSwitch()
+        toggle.controlSize = .small
+        toggle.ruleID = rule.id
+        toggle.state = rule.isEnabled ? .on : .off
+        toggle.target = self
+        toggle.action = #selector(ruleListEnabledChanged(_:))
+        toggle.setAccessibilityLabel("启用规则：\(rule.name)")
+        let stack = NSStackView(views: [dragIcon, label, makeSpacerView(), toggle])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = InterfaceMetrics.space2
+        stack.edgeInsets = NSEdgeInsets(top: 2, left: 6, bottom: 2, right: 6)
         return stack
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
@@ -1235,17 +1921,21 @@ final class RulesPageViewController: NSViewController, NSTableViewDataSource, NS
     }
     @objc private func deleteRule() {
         guard viewModel.selectedRule != nil else { return }
-        let alert = NSAlert(); alert.alertStyle = .warning; alert.messageText = "删除这条规则？"; alert.informativeText = "删除只会修改所选配置档草稿；返回配置档保存前不会写入。"; alert.addButton(withTitle: "删除"); alert.addButton(withTitle: "取消")
+        let alert = NSAlert(); alert.alertStyle = .warning; alert.messageText = "删除这条规则？"; alert.informativeText = "只会修改当前草稿，保存前不会写入。"; alert.addButton(withTitle: "删除"); alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         viewModel.deleteSelectedRule(); tableView.reloadData(); selectCurrentRule(); rebuildEditor()
     }
-    @objc private func ruleListEnabledChanged(_ sender: NSButton) {
-        guard viewModel.draftConfiguration.rules.indices.contains(sender.tag) else { return }
-        viewModel.setRuleEnabled(id: viewModel.draftConfiguration.rules[sender.tag].id, enabled: sender.state == .on); rebuildEditor()
+    @objc private func ruleListEnabledChanged(_ sender: RuleListSwitch) {
+        guard let id = sender.ruleID else { return }
+        viewModel.setRuleEnabled(id: id, enabled: sender.state == .on)
+        tableView.reloadData()
+        rebuildEditor()
     }
-    @objc private func selectedRuleEnabledChanged(_ sender: NSButton) {
+
+    @objc private func selectedRuleEnabledChanged(_ sender: ColoredSwitch) {
         guard let id = viewModel.selectedRuleID else { return }
-        viewModel.setRuleEnabled(id: id, enabled: sender.state == .on); tableView.reloadData()
+        viewModel.setRuleEnabled(id: id, enabled: sender.state == .on)
+        tableView.reloadData()
     }
     @objc private func addCondition() { viewModel.addCondition(); rebuildEditor() }
     @objc private func removeCondition(_ sender: NSButton) {
@@ -1298,12 +1988,19 @@ final class RulesPageViewController: NSViewController, NSTableViewDataSource, NS
         default: break
         }
     }
-    @objc private func actionChanged(_ sender: ActionPopUpButton) {
+    @objc private func actionChanged(_ sender: ActionSegmentedControl) {
         let actions: [DisplayAction] = [.noAction, .enable, .disable]
-        if let target = sender.representedTarget, let action = actions[safe: sender.indexOfSelectedItem] { viewModel.setAction(action, for: target) }
+        if let target = sender.representedTarget, let action = actions[safe: sender.selectedSegment] {
+            viewModel.setAction(action, for: target)
+        }
     }
     @objc private func previewRules() {
-        do { previewLabel.stringValue = PresentationText.previewSummary(try viewModel.preview()) } catch { showPresentationError(error, message: "无法预览规则", in: view.window) }
+        do {
+            _ = try viewModel.preview()
+            rebuildEditor()
+        } catch {
+            showPresentationError(error, message: "无法预览规则", in: view.window)
+        }
     }
     @objc private func restoreDefaults() {
         do {
@@ -1323,6 +2020,7 @@ final class RulesPageViewController: NSViewController, NSTableViewDataSource, NS
 private enum DisplayTableEntry { case section(String); case display(DisplayPresentationRow) }
 private final class AliasTextField: NSTextField { var rowID: String? }
 private final class DisplayActionButton: NSButton { var rowID: String? }
+private final class DisplayConnectionSwitch: ColoredSwitch { var rowID: String? }
 
 // AppKit can inspect a nested status menu before sending menuNeedsUpdate.
 final class DisplayColorMenu: NSMenu, NSMenuDelegate {
@@ -1415,20 +2113,17 @@ final class DisplayColorMenu: NSMenu, NSMenuDelegate {
         stack.alignment = .leading
         stack.spacing = InterfaceMetrics.space1
         if let preference = shownPreference {
-            stack.addArrangedSubview(makeLabel("首选：\(preference.title)", style: .secondary))
             let fallback = NSButton(checkboxWithTitle: "首选不可用时允许降级", target: self, action: #selector(toggleFallback))
             fallback.state = preference.allowsFallback ? .on : .off
+            fallback.toolTip = "\(Self.fallbackHint)\n首选：\(preference.title)"
             stack.addArrangedSubview(fallback)
-            let hint = makeLabel(Self.fallbackHint, style: .secondary)
-            hint.preferredMaxLayoutWidth = 340
-            stack.addArrangedSubview(hint)
             if let warning = display.stableIdentity.flatMap({ status.colorWarnings[$0] }) {
                 let label = makeLabel(warning, style: .secondary)
                 label.textColor = InterfaceColors.warning
                 stack.addArrangedSubview(label)
             }
         } else if !status.inventory.hasUniqueActiveDisplay(display) {
-            stack.addArrangedSubview(makeLabel("缺少唯一硬件标识，无法锁定", style: .secondary))
+            lock.toolTip = "缺少唯一硬件标识，无法锁定"
         }
         return stack
     }
@@ -1478,153 +2173,513 @@ final class DisplaysPageViewController: NSViewController, NSTableViewDataSource,
     private let recoveryExplanation = makeLabel("", style: .secondary)
     private var entries: [DisplayTableEntry] = []
     private var selectedRowID: String?
-    init(runtime: DisplayManagingRuntime, onLastActiveSafetyBlock: @escaping () -> Void) { viewModel = DisplaysViewModel(runtime: runtime); self.onLastActiveSafetyBlock = onLastActiveSafetyBlock; super.init(nibName: nil, bundle: nil) }
+
+    init(runtime: DisplayManagingRuntime, onLastActiveSafetyBlock: @escaping () -> Void) {
+        viewModel = DisplaysViewModel(runtime: runtime)
+        self.onLastActiveSafetyBlock = onLastActiveSafetyBlock
+        super.init(nibName: nil, bundle: nil)
+    }
+
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
     override func loadView() {
-        let split = NSSplitView(); split.isVertical = true; split.dividerStyle = .thin
-        split.addArrangedSubview(buildDisplayList()); split.addArrangedSubview(buildDetails()); split.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
-        view = split; rebuildEntries(); rebuildDetails()
+        let split = NSSplitView()
+        split.isVertical = true
+        split.dividerStyle = .thin
+        split.addArrangedSubview(buildDisplayList())
+        split.addArrangedSubview(buildDetails())
+        split.setHoldingPriority(.defaultHigh, forSubviewAt: 0)
+        view = split
+        rebuildEntries()
+        selectDefaultRowIfNeeded()
+        tableView.reloadData()
+        restoreSelection()
+        rebuildDetails()
+        updateRecoveryControls()
     }
+
     func refreshFromRuntime() {
         guard isViewLoaded else { return }
-        rebuildEntries(); tableView.reloadData(); restoreSelection(); rebuildDetails()
+        rebuildEntries()
+        selectDefaultRowIfNeeded()
+        tableView.reloadData()
+        restoreSelection()
+        rebuildDetails()
         updateRecoveryControls()
     }
+
+    func select(rowID: String) {
+        guard viewModel.row(id: rowID) != nil else { return }
+        selectedRowID = rowID
+        guard isViewLoaded else { return }
+        rebuildEntries()
+        tableView.reloadData()
+        restoreSelection()
+        rebuildDetails()
+    }
+
     private func buildDisplayList() -> NSView {
-        let container = NSView(); let heading = makeLabel("显示器", style: .section); let explanation = makeLabel("当前状态与历史记录分开显示。", style: .secondary)
-        let scroll = NSScrollView(); scroll.hasVerticalScroller = true
-        tableView.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("display"))); tableView.headerView = nil; tableView.delegate = self; tableView.dataSource = self; tableView.rowHeight = InterfaceMetrics.space6 + InterfaceMetrics.space3; scroll.documentView = tableView
-        let refresh = NSButton(title: "刷新状态", target: self, action: #selector(refreshClicked))
-        restoreAllButton.target = self; restoreAllButton.action = #selector(restoreAllClicked)
+        let container = NSView()
+        let refresh = makeIconButton(
+            systemName: "arrow.clockwise",
+            label: "刷新显示器状态",
+            target: self,
+            action: #selector(refreshClicked)
+        )
+        refresh.controlSize = .small
+        refresh.toolTip = "刷新显示器状态"
+        let headingRow = NSStackView(views: [makeSpacerView(), refresh])
+        headingRow.orientation = .horizontal
+        headingRow.alignment = .centerY
+        headingRow.spacing = InterfaceMetrics.space2
+        let legend = makeLegend()
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        tableView.addTableColumn(NSTableColumn(identifier: NSUserInterfaceItemIdentifier("display")))
+        tableView.headerView = nil
+        tableView.delegate = self
+        tableView.dataSource = self
+        tableView.rowHeight = InterfaceMetrics.space6 + InterfaceMetrics.space5
+        tableView.intercellSpacing = NSSize(width: 0, height: 2)
+        tableView.backgroundColor = .clear
+        tableView.selectionHighlightStyle = .regular
+        scroll.documentView = tableView
+        restoreAllButton.target = self
+        restoreAllButton.action = #selector(restoreAllClicked)
+        restoreAllButton.toolTip = "先确认每台可恢复显示器，再批量恢复。"
         updateRecoveryControls()
-        for child in [heading, explanation, scroll, recoveryExplanation, refresh, restoreAllButton] { child.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(child) }
+        for child in [headingRow, legend, scroll, recoveryExplanation, restoreAllButton] {
+            child.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(child)
+        }
         NSLayoutConstraint.activate([
             container.widthAnchor.constraint(equalToConstant: InterfaceMetrics.displaysListWidth),
-            heading.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4), heading.topAnchor.constraint(equalTo: container.topAnchor, constant: InterfaceMetrics.space4),
-            explanation.leadingAnchor.constraint(equalTo: heading.leadingAnchor), explanation.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: InterfaceMetrics.space1),
-            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor), scroll.topAnchor.constraint(equalTo: explanation.bottomAnchor, constant: InterfaceMetrics.space3), scroll.bottomAnchor.constraint(equalTo: recoveryExplanation.topAnchor, constant: -InterfaceMetrics.space3),
-            recoveryExplanation.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4), recoveryExplanation.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -InterfaceMetrics.space4), recoveryExplanation.bottomAnchor.constraint(equalTo: refresh.topAnchor, constant: -InterfaceMetrics.space2),
-            refresh.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4), refresh.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -InterfaceMetrics.space4),
-            restoreAllButton.leadingAnchor.constraint(equalTo: refresh.trailingAnchor, constant: InterfaceMetrics.space2), restoreAllButton.centerYAnchor.constraint(equalTo: refresh.centerYAnchor)
+            headingRow.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
+            headingRow.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
+            headingRow.topAnchor.constraint(equalTo: container.topAnchor, constant: InterfaceMetrics.space4),
+            legend.leadingAnchor.constraint(equalTo: headingRow.leadingAnchor),
+            legend.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
+            legend.topAnchor.constraint(equalTo: headingRow.bottomAnchor, constant: InterfaceMetrics.space2),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scroll.topAnchor.constraint(equalTo: legend.bottomAnchor, constant: InterfaceMetrics.space2),
+            scroll.bottomAnchor.constraint(equalTo: recoveryExplanation.topAnchor, constant: -InterfaceMetrics.space2),
+            recoveryExplanation.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
+            recoveryExplanation.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
+            recoveryExplanation.bottomAnchor.constraint(equalTo: restoreAllButton.topAnchor, constant: -InterfaceMetrics.space1),
+            restoreAllButton.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: InterfaceMetrics.space4),
+            restoreAllButton.trailingAnchor.constraint(lessThanOrEqualTo: container.trailingAnchor, constant: -InterfaceMetrics.space4),
+            restoreAllButton.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -InterfaceMetrics.space4)
         ])
         return container
     }
+
+    private func makeLegend() -> NSView {
+        let items: [(String, DisplayStatusTone)] = [
+            ("活动", .active), ("在线", .online), ("关闭/待恢复", .warning), ("未观察到", .historical)
+        ]
+        let stack = NSStackView()
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = InterfaceMetrics.space2
+        for (title, tone) in items {
+            let dot = StatusDotView(tone: tone, diameter: 7, accessibilityLabel: title)
+            let label = makeLabel(title, style: .secondary)
+            label.font = .systemFont(ofSize: NSFont.smallSystemFontSize - 1)
+            let item = NSStackView(views: [dot, label])
+            item.orientation = .horizontal
+            item.alignment = .centerY
+            item.spacing = 3
+            stack.addArrangedSubview(item)
+        }
+        stack.toolTip = "绿色：活动且可绘制；蓝色：在线；橙色：由本应用关闭或恢复待确认；红色：恢复异常；灰色：当前未观察到。"
+        return stack
+    }
+
     private func updateRecoveryControls() {
         let plan = viewModel.runtime.status.recoveryPlan
         restoreAllButton.isEnabled = !plan.isEmpty
+        restoreAllButton.isHidden = plan.isEmpty
+        recoveryExplanation.isHidden = plan.isEmpty
         recoveryExplanation.stringValue = plan.isEmpty
             ? PresentationText.noRecoverableDisplays
-            : "可恢复 \(plan.targets.count) 台显示器；执行前会再次确认。"
+            : "可恢复 \(plan.targets.count) 台显示器"
     }
+
     private func buildDetails() -> NSView {
-        let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.drawsBackground = false
-        detailStack.orientation = .vertical; detailStack.alignment = .leading; detailStack.spacing = InterfaceMetrics.space4; detailStack.edgeInsets = NSEdgeInsets(top: InterfaceMetrics.space4, left: InterfaceMetrics.space5, bottom: InterfaceMetrics.space5, right: InterfaceMetrics.space5); detailStack.translatesAutoresizingMaskIntoConstraints = false
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.drawsBackground = false
+        detailStack.orientation = .vertical
+        detailStack.alignment = .leading
+        detailStack.spacing = InterfaceMetrics.space4
+        detailStack.edgeInsets = NSEdgeInsets(
+            top: InterfaceMetrics.space4,
+            left: InterfaceMetrics.space5,
+            bottom: InterfaceMetrics.space5,
+            right: InterfaceMetrics.space5
+        )
+        detailStack.translatesAutoresizingMaskIntoConstraints = false
         scroll.documentView = detailStack
-        NSLayoutConstraint.activate([detailStack.widthAnchor.constraint(greaterThanOrEqualToConstant: InterfaceMetrics.editorMinimumWidth), detailStack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor)])
+        NSLayoutConstraint.activate([
+            detailStack.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor),
+            detailStack.widthAnchor.constraint(greaterThanOrEqualToConstant: InterfaceMetrics.editorMinimumWidth)
+        ])
         return scroll
     }
+
     private func rebuildEntries() {
         entries = []
-        if !viewModel.currentRows.isEmpty { entries.append(.section("当前及本应用可恢复")); entries.append(contentsOf: viewModel.currentRows.map(DisplayTableEntry.display)) }
-        if !viewModel.historicalRows.isEmpty { entries.append(.section("历史记录")); entries.append(contentsOf: viewModel.historicalRows.map(DisplayTableEntry.display)) }
+        if !viewModel.currentRows.isEmpty {
+            entries.append(.section("当前"))
+            entries.append(contentsOf: viewModel.currentRows.map(DisplayTableEntry.display))
+        }
+        if !viewModel.historicalRows.isEmpty {
+            entries.append(.section("历史记录"))
+            entries.append(contentsOf: viewModel.historicalRows.map(DisplayTableEntry.display))
+        }
     }
+
+    private func selectDefaultRowIfNeeded() {
+        if let selectedRowID, viewModel.row(id: selectedRowID) != nil { return }
+        selectedRowID = viewModel.currentRows.first?.id ?? viewModel.rows.first?.id
+    }
+
     private func rebuildDetails() {
         clearArrangedSubviews(detailStack)
         guard let selectedRowID, let row = viewModel.row(id: selectedRowID) else {
-            detailStack.addArrangedSubview(makeLabel("选择一台显示器", style: .title)); detailStack.addArrangedSubview(makeLabel("查看可观察状态、显示模式、身份信息和安全的手动操作。", style: .secondary)); return
+            detailStack.addArrangedSubview(makeLabel("选择一台显示器", style: .title))
+            return
         }
-        detailStack.addArrangedSubview(makeLabel(row.title, style: .title))
-        if let secondary = row.secondaryName { detailStack.addArrangedSubview(makeLabel("系统名称：\(secondary)", style: .secondary)) }
-        let stateLabel = makeLabel(row.stateSummary, style: .section); stateLabel.textColor = row.state == .disabledByThisAppConnectionUnknown || row.recoveryEvidence != nil ? InterfaceColors.warning : InterfaceColors.primaryText
-        detailStack.addArrangedSubview(stateLabel); detailStack.addArrangedSubview(makeLabel(row.rowDetail, style: .secondary))
-        let alias = AliasTextField(string: row.alias ?? ""); alias.placeholderString = "可选别名"; alias.rowID = row.id; alias.delegate = self; alias.isEnabled = row.target != nil; alias.widthAnchor.constraint(equalToConstant: InterfaceMetrics.controlWidth * 2).isActive = true
-        let aliasRow = NSStackView(views: [makeLabel("别名", style: .secondary), alias]); aliasRow.orientation = .horizontal; aliasRow.spacing = InterfaceMetrics.space3; detailStack.addArrangedSubview(aliasRow)
-        if row.target == nil { detailStack.addArrangedSubview(makeLabel("缺少可靠厂商与型号标识，不能持久化别名。", style: .secondary)) }
-        detailStack.addArrangedSubview(makeLabel("可观察详情", style: .section)); detailStack.addArrangedSubview(detailGrid(for: row))
-        if let action = row.manualAction, let actionTitle = row.manualActionTitle {
-            let button = DisplayActionButton(title: actionTitle, target: self, action: #selector(manualActionClicked(_:))); button.rowID = row.id; if action == .disable { button.contentTintColor = InterfaceColors.destructive }; detailStack.addArrangedSubview(button)
-            detailStack.addArrangedSubview(makeLabel("手动操作使用与规则执行相同的安全检查，并会暂停自动化。", style: .secondary))
-        } else { detailStack.addArrangedSubview(makeLabel("此历史记录当前没有可执行的手动操作。", style: .secondary)) }
-        if row.isHistorical {
-            let forget = DisplayActionButton(title: "遗忘此历史显示器…", target: self, action: #selector(forgetClicked(_:))); forget.rowID = row.id; forget.isEnabled = row.canForget; forget.contentTintColor = InterfaceColors.destructive
-            detailStack.addArrangedSubview(forget); detailStack.addArrangedSubview(makeLabel(row.forgetExplanation, style: .secondary))
+
+        func addFullWidth(_ view: NSView) {
+            detailStack.addArrangedSubview(view)
+            view.widthAnchor.constraint(equalTo: detailStack.widthAnchor, constant: -InterfaceMetrics.space5 * 2).isActive = true
         }
-    }
-    private func detailGrid(for row: DisplayPresentationRow) -> NSGridView {
-        let mirror = row.mirrorsRuntimeID.map { "镜像到运行 ID \($0)" } ?? "未镜像"; let runtimeID = row.runtimeID.map(String.init) ?? "当前不可用"; let serial = row.stableIdentity.map { String($0.serialNumber) } ?? "不可靠或不可用"
-        let mode: String; let refresh: String
-        if let value = row.mode { mode = "逻辑 \(value.logicalWidth)×\(value.logicalHeight)，像素 \(value.pixelWidth)×\(value.pixelHeight)，旋转 \(String(format: "%.0f°", value.rotationDegrees))"; refresh = value.refreshRate > 0 ? String(format: "%.2f Hz", value.refreshRate) : "未知" } else { mode = "当前不可观察"; refresh = "当前不可观察" }
-        let rows: [[NSView]] = [
-            [makeLabel("模式", style: .secondary), makeLabel(mode)], [makeLabel("刷新率", style: .secondary), makeLabel(refresh)], [makeLabel("镜像", style: .secondary), makeLabel(mirror)],
-            [makeLabel("厂商 ID", style: .secondary), makeLabel(String(row.family.vendorID))], [makeLabel("型号 ID", style: .secondary), makeLabel(String(row.family.modelID))], [makeLabel("序列号", style: .secondary), makeLabel(serial)],
-            [makeLabel("稳定标识", style: .secondary), makeLabel(row.stableIdentitySummary)], [makeLabel("运行 ID", style: .secondary), makeLabel(runtimeID)]
-        ]
-        let grid = NSGridView(views: rows)
+
+        let header = NSStackView()
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = InterfaceMetrics.space3
+        header.addArrangedSubview(makeDisplayIcon(for: row, size: 28))
+        let titleColumn = NSStackView()
+        titleColumn.orientation = .vertical
+        titleColumn.alignment = .leading
+        titleColumn.spacing = InterfaceMetrics.space1
+        let titleRow = NSStackView()
+        titleRow.orientation = .horizontal
+        titleRow.alignment = .centerY
+        titleRow.spacing = InterfaceMetrics.space2
+        titleRow.addArrangedSubview(makeLabel(row.title, style: .title))
+        if row.isMain {
+            titleRow.addArrangedSubview(TagView(text: "主", color: .controlAccentColor, fontSize: 10))
+        }
+        titleColumn.addArrangedSubview(titleRow)
+        titleColumn.addArrangedSubview(makeStatusTag(row.stateSummary, tone: row.statusTone))
+        header.addArrangedSubview(titleColumn)
+        header.addArrangedSubview(makeSpacerView())
+        if !row.isHistorical {
+            header.addArrangedSubview(makeConnectionControl(for: row))
+        }
+        header.toolTip = detailSummary(for: row)
+        addFullWidth(header)
+
+        if let hint = connectionHint(for: row), row.recoveryEvidence != nil || row.manualAction == nil {
+            let hintLabel = makeLabel(hint, style: .secondary)
+            hintLabel.maximumNumberOfLines = 2
+            addFullWidth(hintLabel)
+        }
+
         if let display = row.colorModeTarget {
+            let (colorCard, colorContent) = makeDetailCard(title: "色彩模式", systemImage: "paintpalette")
             let picker = NSPopUpButton(frame: .zero, pullsDown: false)
             let menu = DisplayColorMenu(runtime: viewModel.runtime, display: display, picker: picker)
-            grid.insertRow(at: 2, with: [makeLabel("色彩模式", style: .secondary), picker])
-            grid.insertRow(at: 3, with: [NSGridCell.emptyContentView, menu.protectionControls()])
+            picker.toolTip = "只改信号格式，切换会暂停自动化。"
+            let pickerRow = NSStackView()
+            pickerRow.orientation = .horizontal
+            pickerRow.alignment = .centerY
+            pickerRow.spacing = InterfaceMetrics.space3
+            pickerRow.addArrangedSubview(picker)
+            pickerRow.addArrangedSubview(makeSpacerView())
+            colorContent.addArrangedSubview(pickerRow)
+            pickerRow.widthAnchor.constraint(equalTo: colorContent.widthAnchor).isActive = true
+            let controls = menu.protectionControls()
+            colorContent.addArrangedSubview(controls)
+            controls.widthAnchor.constraint(equalTo: colorContent.widthAnchor).isActive = true
+            addFullWidth(colorCard)
         }
-        grid.rowSpacing = InterfaceMetrics.space2; grid.columnSpacing = InterfaceMetrics.space4; grid.column(at: 0).xPlacement = .trailing; grid.column(at: 1).xPlacement = .leading; return grid
+
+        let (nameCard, nameContent) = makeDetailCard(title: "名称", systemImage: "tag")
+        let alias = AliasTextField(string: row.alias ?? "")
+        alias.placeholderString = "别名"
+        alias.rowID = row.id
+        alias.delegate = self
+        alias.isEnabled = row.target != nil
+        alias.toolTip = row.target == nil ? "缺少可靠厂商与型号标识，不能保存别名。" : "显示器别名"
+        alias.widthAnchor.constraint(equalToConstant: InterfaceMetrics.controlWidth * 2).isActive = true
+        nameContent.addArrangedSubview(alias)
+        addFullWidth(nameCard)
+
+        if row.isHistorical {
+            let forget = DisplayActionButton(title: "遗忘…", target: self, action: #selector(forgetClicked(_:)))
+            forget.image = makeSymbolImage("trash", pointSize: 12, weight: .medium)
+            forget.imagePosition = .imageLeading
+            forget.bezelStyle = .rounded
+            forget.contentTintColor = InterfaceColors.destructive
+            forget.toolTip = "\(row.forgetExplanation)\n遗忘此历史显示器…"
+            forget.setAccessibilityLabel("遗忘此历史显示器")
+            forget.rowID = row.id
+            forget.isEnabled = row.canForget
+            detailStack.addArrangedSubview(forget)
+        }
     }
+
+    private func makeConnectionControl(for row: DisplayPresentationRow) -> NSView {
+        guard !row.isHistorical else {
+            return makeLabel("未观察到", style: .secondary)
+        }
+        guard row.runtimeID != nil else {
+            return makeLabel("无运行标识", style: .secondary)
+        }
+        if row.recoveryEvidence == .pendingConfirmation {
+            let toggle = ColoredSwitch()
+            toggle.controlSize = .small
+            toggle.state = .on
+            toggle.isEnabled = false
+            toggle.setAccessibilityLabel("恢复待确认：\(row.title)")
+            let confirm = DisplayActionButton(title: "确认恢复", target: self, action: #selector(manualActionClicked(_:)))
+            confirm.rowID = row.id
+            let stack = NSStackView(views: [toggle, confirm])
+            stack.orientation = .vertical
+            stack.alignment = .trailing
+            stack.spacing = InterfaceMetrics.space1
+            return stack
+        }
+        guard let action = row.manualAction else {
+            let toggle = ColoredSwitch()
+            toggle.controlSize = .small
+            toggle.state = .off
+            toggle.isEnabled = false
+            toggle.setAccessibilityLabel("缺少可靠标识，无法操作")
+            toggle.toolTip = connectionHint(for: row)
+            return toggle
+        }
+        let toggle = DisplayConnectionSwitch()
+        toggle.controlSize = .small
+        toggle.state = action == .disable ? .on : .off
+        toggle.rowID = row.id
+        toggle.target = self
+        toggle.action = #selector(connectionSwitchChanged(_:))
+        toggle.setAccessibilityLabel("\(action == .disable ? "关闭" : "开启")：\(row.title)")
+        toggle.toolTip = connectionHint(for: row)
+        return toggle
+    }
+
+    private func connectionHint(for row: DisplayPresentationRow) -> String? {
+        if row.isHistorical {
+            return "历史记录不代表物理连接。"
+        }
+        if row.recoveryEvidence == .pendingConfirmation {
+            return "上次关闭结果待确认，确认恢复后更新证据。"
+        }
+        if row.recoveryEvidence != nil {
+            return "可能仍物理连接，开启会重新确认身份。"
+        }
+        switch row.state {
+        case .active, .online:
+            return row.manualAction == nil
+                ? "缺少唯一标识，无法安全操作。"
+                : "关闭后保留恢复证据，直到确认恢复。"
+        case .disabledByThisAppConnectionUnknown:
+            return "开启会重新启用此显示器。"
+        case .notObserved:
+            return nil
+        }
+    }
+
+    private func detailSummary(for row: DisplayPresentationRow) -> String {
+        var lines: [String] = []
+        if let secondaryName = row.secondaryName { lines.append(secondaryName) }
+        lines.append("\(row.kindName)\(row.isMain ? " · 主显示器" : "")")
+        if let value = row.mode {
+            lines.append("逻辑 \(value.logicalWidth)×\(value.logicalHeight) · 像素 \(value.pixelWidth)×\(value.pixelHeight) · 旋转 \(String(format: "%.0f°", value.rotationDegrees))")
+            lines.append(value.refreshRate > 0 ? String(format: "刷新率 %.2f Hz", value.refreshRate) : "刷新率未知")
+        } else {
+            lines.append("当前不可观察")
+        }
+        if let mirror = row.mirrorsRuntimeID { lines.append("镜像到运行 ID \(mirror)") }
+        lines.append("厂商 \(row.family.vendorID) · 型号 \(row.family.modelID)")
+        if let stable = row.stableIdentity { lines.append("序列号 \(stable.serialNumber)") }
+        lines.append("稳定标识 \(row.stableIdentitySummary)")
+        if let runtimeID = row.runtimeID { lines.append("运行 ID \(runtimeID)") }
+        return lines.joined(separator: "\n")
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
-    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { entries.indices.contains(row) && { if case .section = entries[row] { return true }; return false }() }
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { entries.indices.contains(row) && { if case .display = entries[row] { return true }; return false }() }
+
+    func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool {
+        entries.indices.contains(row) && { if case .section = entries[row] { return true }; return false }()
+    }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+        entries.indices.contains(row) && { if case .display = entries[row] { return true }; return false }()
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        DisplayTableRowView()
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row index: Int) -> NSView? {
         guard entries.indices.contains(index) else { return nil }
         switch entries[index] {
-        case .section(let title): return makeLabel(title, style: .section)
+        case .section(let title):
+            let label = makeLabel(title, style: .secondary)
+            label.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
+            return label
         case .display(let row):
-            let title = makeLabel(row.title); title.lineBreakMode = .byTruncatingTail
-            let detailText = [row.secondaryName, row.rowDetail].compactMap { $0 }.joined(separator: " · ")
-            let detail = makeLabel(detailText, style: .secondary); detail.lineBreakMode = .byTruncatingTail
-            let stack = NSStackView(views: [title, detail]); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = InterfaceMetrics.space1; return stack
+            let titleLabel = makeLabel(row.title, style: .body)
+            titleLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+            titleLabel.maximumNumberOfLines = 1
+            titleLabel.lineBreakMode = .byTruncatingTail
+            titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let titleRow = NSStackView(views: [titleLabel])
+            titleRow.orientation = .horizontal
+            titleRow.alignment = .centerY
+            titleRow.spacing = InterfaceMetrics.space1
+            if row.isMain {
+                titleRow.addArrangedSubview(TagView(text: "主", color: .controlAccentColor, fontSize: 9))
+            }
+            let detailLabel = makeLabel("\(row.kindName) · \(row.stateSummary)", style: .secondary)
+            detailLabel.maximumNumberOfLines = 1
+            detailLabel.lineBreakMode = .byTruncatingTail
+            detailLabel.textColor = InterfaceColors.statusColor(row.statusTone)
+            detailLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let textStack = NSStackView(views: [titleRow, detailLabel])
+            textStack.orientation = .vertical
+            textStack.alignment = .leading
+            textStack.spacing = 2
+            textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let stack = NSStackView(views: [
+                StatusDotView(tone: row.statusTone, diameter: 10, accessibilityLabel: row.stateSummary),
+                makeDisplayIcon(for: row, size: 17),
+                textStack
+            ])
+            stack.orientation = .horizontal
+            stack.alignment = .centerY
+            stack.spacing = InterfaceMetrics.space2
+            stack.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 8)
+            return stack
         }
     }
+
     func tableViewSelectionDidChange(_ notification: Notification) {
         let index = tableView.selectedRow
-        guard entries.indices.contains(index), case .display(let row) = entries[index] else { selectedRowID = nil; rebuildDetails(); return }
-        selectedRowID = row.id; rebuildDetails()
+        guard entries.indices.contains(index), case .display(let row) = entries[index] else {
+            selectedRowID = nil
+            rebuildDetails()
+            return
+        }
+        selectedRowID = row.id
+        rebuildDetails()
     }
+
     func controlTextDidEndEditing(_ obj: Notification) {
         guard let field = obj.object as? AliasTextField, let rowID = field.rowID else { return }
-        do { _ = try viewModel.setAlias(field.stringValue, for: rowID); selectedRowID = rowID; refreshFromRuntime() } catch { showPresentationError(error, message: "无法保存显示器别名", in: view.window) }
+        do {
+            _ = try viewModel.setAlias(field.stringValue, for: rowID)
+            selectedRowID = rowID
+            refreshFromRuntime()
+        } catch {
+            showPresentationError(error, message: "无法保存显示器别名", in: view.window)
+        }
     }
+
     @objc private func refreshClicked() {
         do {
             CoreGraphicsDisplayAdapter.refreshColorDisplays()
             _ = try viewModel.refresh()
             refreshFromRuntime()
-        } catch { showPresentationError(error, message: "无法刷新显示器状态", in: view.window) }
+        } catch {
+            showPresentationError(error, message: "无法刷新显示器状态", in: view.window)
+        }
     }
+
     @objc private func restoreAllClicked() {
         runDisplayRecoveryFlow(runtime: viewModel.runtime, in: view.window)
         refreshFromRuntime()
     }
+
+    @objc private func connectionSwitchChanged(_ sender: DisplayConnectionSwitch) {
+        guard let rowID = sender.rowID, let row = viewModel.row(id: rowID), let action = row.manualAction else {
+            refreshFromRuntime()
+            return
+        }
+        let requested: DisplayAction = sender.state == .on ? .enable : .disable
+        guard requested == action else {
+            refreshFromRuntime()
+            return
+        }
+        executeManualAction(for: rowID, action: action)
+    }
+
     @objc private func manualActionClicked(_ sender: DisplayActionButton) {
         guard let rowID = sender.rowID, let row = viewModel.row(id: rowID), let action = row.manualAction else { return }
-        if action == .disable && row.isMain {
-            let alert = NSAlert(); alert.alertStyle = .critical; alert.messageText = "关闭当前主显示器？"; alert.informativeText = "画面可能立即转移或短暂中断。运行时仍会阻止关闭最后一台活动且可绘制的显示器。"; alert.addButton(withTitle: "仍要关闭"); alert.addButton(withTitle: "取消")
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+        executeManualAction(for: rowID, action: action)
+    }
+
+    private func executeManualAction(for rowID: String, action: DisplayAction) {
+        guard let row = viewModel.row(id: rowID) else { return }
+        if action == .disable {
+            let confirmation = PresentationText.manualDisableConfirmation(displayName: row.title, isMain: row.isMain)
+            let alert = NSAlert()
+            alert.alertStyle = confirmation.isCritical ? .critical : .warning
+            alert.messageText = confirmation.title
+            alert.informativeText = confirmation.explanation
+            alert.addButton(withTitle: confirmation.confirmTitle)
+            alert.addButton(withTitle: "取消")
+            guard alert.runModal() == .alertFirstButtonReturn else {
+                refreshFromRuntime()
+                return
+            }
         }
-        do { _ = try viewModel.performManualAction(for: rowID); refreshFromRuntime() } catch {
+        do {
+            _ = try viewModel.performManualAction(for: rowID)
+            refreshFromRuntime()
+        } catch {
             if let coordinatorError = error as? AutomationCoordinatorError,
                case .lastActiveDisplay = coordinatorError {
                 onLastActiveSafetyBlock()
             }
             showPresentationError(error, message: "显示器操作未完成", in: view.window)
+            refreshFromRuntime()
         }
     }
+
     @objc private func forgetClicked(_ sender: DisplayActionButton) {
         guard let rowID = sender.rowID, let row = viewModel.row(id: rowID) else { return }
-        let alert = NSAlert(); alert.alertStyle = .warning; alert.messageText = "遗忘“\(row.title)”？"; alert.informativeText = "这只会删除历史记录和别名，不会尝试连接、开启或关闭显示器。"; alert.addButton(withTitle: "遗忘"); alert.addButton(withTitle: "取消")
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "遗忘“\(row.title)”？"
+        alert.informativeText = "这只会删除历史记录和别名，不会尝试连接、开启或关闭显示器。"
+        alert.addButton(withTitle: "遗忘")
+        alert.addButton(withTitle: "取消")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do { _ = try viewModel.forget(rowID: rowID); selectedRowID = nil; refreshFromRuntime() } catch { showPresentationError(error, message: "无法遗忘历史显示器", in: view.window) }
+        do {
+            _ = try viewModel.forget(rowID: rowID)
+            selectedRowID = nil
+            refreshFromRuntime()
+        } catch {
+            showPresentationError(error, message: "无法遗忘历史显示器", in: view.window)
+        }
     }
+
     private func restoreSelection() {
-        guard let selectedRowID, let index = entries.firstIndex(where: { if case .display(let row) = $0 { return row.id == selectedRowID }; return false }) else { tableView.deselectAll(nil); return }
+        guard let selectedRowID, let index = entries.firstIndex(where: { if case .display(let row) = $0 { return row.id == selectedRowID }; return false }) else {
+            tableView.deselectAll(nil)
+            return
+        }
         tableView.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
     }
 }
