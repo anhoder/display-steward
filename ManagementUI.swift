@@ -113,6 +113,11 @@ final class TagView: NSView {
 }
 
 private final class DisplayTableRowView: NSTableRowView {
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
         let rect = bounds.insetBy(dx: 6, dy: 3)
@@ -300,6 +305,12 @@ class ColoredSwitch: NSControl {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard isEnabled else { return }
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard isEnabled else { return }
         isPressed = true
@@ -350,12 +361,19 @@ final class DisplayMenuSwitch: ColoredSwitch {
     var expectedAction: DisplayAction?
 }
 
+private final class MenuHeaderView: NSView {
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+}
+
 func makeDisplayMenuHeader(
     row: DisplayPresentationRow,
     switchTarget: AnyObject?,
     switchAction: Selector?
 ) -> NSView {
-    let container = NSView(frame: NSRect(x: 0, y: 0, width: InterfaceMetrics.menuMinimumWidth, height: 46))
+    let container = MenuHeaderView(frame: NSRect(x: 0, y: 0, width: InterfaceMetrics.menuMinimumWidth, height: 46))
     container.autoresizingMask = [.width]
     let stack = NSStackView()
     stack.orientation = .horizontal
@@ -443,6 +461,8 @@ private final class FlippedStackView: NSStackView {
 
 private func makeLabel(_ text: String, style: LabelStyle = .body) -> NSTextField {
     let label = NSTextField(wrappingLabelWithString: text)
+    label.isSelectable = false
+    label.isEditable = false
     switch style {
     case .title:
         label.font = .systemFont(ofSize: NSFont.systemFontSize + 6, weight: .semibold)

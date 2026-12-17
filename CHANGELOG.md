@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Paused automation stays paused after reconnecting displays, relaunching Display Steward or restarting the Mac.
 - Color choices refresh after switching cables or reconnecting two monitors in a different order. A temporarily unavailable signal no longer leaves the Settings picker disabled.
 - Menu bar and Settings switches now draw an explicit accent-colored on track instead of relying on AppKit's inactive-window gray styling, so an enabled display switch is visibly on.
+- Static labels no longer use selectable text fields that showed an I-beam cursor; menu headers, switches, and selectable list rows now show a pointing-hand cursor.
 
 ### Added
 

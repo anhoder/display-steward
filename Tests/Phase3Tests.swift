@@ -706,6 +706,8 @@ runner.run("settings window unifies summary, rules, and displays") {
     try equal(settings.window?.title, "Display Steward 设置", "settings title changed")
     let buttonTitles = allSubviews(of: content).compactMap { ($0 as? NSButton)?.title }
     try expect(buttonTitles.contains("启用"), "automation master missing")
+    let staticLabels = allSubviews(of: content).compactMap { $0 as? NSTextField }.filter { !$0.isEditable }
+    try expect(!staticLabels.isEmpty && staticLabels.allSatisfy { !$0.isSelectable }, "static labels still show an I-beam cursor")
     try expect(!buttonTitles.contains("关闭内置显示器") && !buttonTitles.contains("恢复内置显示器"), "fixed built-in buttons survived")
     let navigation = allSubviews(of: content).compactMap { $0 as? NSSegmentedControl }
     try equal(navigation.count, 1, "settings section navigation changed")
