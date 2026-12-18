@@ -469,7 +469,7 @@ enum PresentationText {
         } else if let pauseReason = status.pauseReason {
             switch pauseReason {
             case .manualDisplayAction:
-                stateText = "自动化已暂停：等待显示器拓扑变化，或手动继续"
+                stateText = "手动操作后自动化已暂停，插拔显示器不会继续自动化"
             case .explicit:
                 stateText = "自动化已手动暂停"
             }

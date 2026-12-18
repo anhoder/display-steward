@@ -9,6 +9,7 @@ enum InterfaceMetrics {
     static let space4: CGFloat = 16
     static let space5: CGFloat = 24
     static let space6: CGFloat = 32
+    static let menuMinimumWidth: CGFloat = 320
     static let settingsWindowSize = NSSize(width: 1160, height: 720)
     static let settingsContentWidth: CGFloat = 720
     static let profilesListWidth: CGFloat = 272
@@ -354,7 +355,8 @@ func makeDisplayMenuHeader(
     switchTarget: AnyObject?,
     switchAction: Selector?
 ) -> NSView {
-    let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 46))
+    let container = NSView(frame: NSRect(x: 0, y: 0, width: InterfaceMetrics.menuMinimumWidth, height: 46))
+    container.autoresizingMask = [.width]
     let stack = NSStackView()
     stack.orientation = .horizontal
     stack.alignment = .centerY
@@ -371,6 +373,9 @@ func makeDisplayMenuHeader(
 
     let dot = StatusDotView(tone: row.statusTone, diameter: 10, accessibilityLabel: "\(row.title)：\(row.stateSummary)")
     let icon = makeDisplayIcon(for: row, size: 16)
+    icon.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+    icon.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+    icon.widthAnchor.constraint(equalToConstant: InterfaceMetrics.space5).isActive = true
     stack.addArrangedSubview(dot)
     stack.addArrangedSubview(icon)
 
@@ -408,6 +413,8 @@ func makeDisplayMenuHeader(
         if let action = row.manualAction {
             let toggle = DisplayMenuSwitch()
             toggle.controlSize = .small
+            toggle.setContentHuggingPriority(.required, for: .horizontal)
+            toggle.setContentCompressionResistancePriority(.required, for: .horizontal)
             toggle.state = (row.state == .active || row.state == .online) ? .on : .off
             toggle.isEnabled = row.recoveryEvidence != .pendingConfirmation && switchTarget != nil && switchAction != nil
             toggle.rowID = row.id

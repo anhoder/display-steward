@@ -27,7 +27,7 @@ Display Steward is a native macOS menu-bar app for rule-driven, multi-display ma
 -- Display mode, refresh rate, and rotation are separate manual controls plus optional per-display locks stored on exact `KnownDisplay` records. Mode enumeration requests duplicate low-resolution variants and filters to desktop-usable modes so hidden HiDPI modes are offered alongside 1x modes. Manual changes pause automation and are verified by readback; locks restore after startup, wake, display events, and mode changes even with rule automation off or paused, keep the current value with a bounded warning when unavailable, and never alter enable/disable rules.
 - Preserve at least one active usable display. When equal-priority disables need arbitration, retain the current main display first, then a built-in display, then stable identity order.
 - Automatic work uses screen events plus debounce and optional polling. Startup and wake share a stabilization deadline. If displays are online but none are active, defer instead of acting.
-- Manual display operations use the coordinator and the same safety checks. They pause automation until a real online-identity topology change, explicit Resume, app restart, or Save and Apply.
+- Manual display operations use the coordinator and the same safety checks. Pauses survive topology changes and restarts until Resume, Profile activation, or Save and Apply. With no physical display online, only a rule restoring an app-disabled built-in may run without ending the pause.
 - Aggregate recovery freezes the user-confirmed current-boot recovery targets, revalidates every identity, enables all still-actionable targets in one CoreGraphics session transaction, reports per-display restored/unresolved/uncertain/skipped outcomes, retires only durably settled evidence, and keeps automation paused. Online committed-uncertain records require explicit stable enable confirmation; history and stale boot IDs are never candidates.
 - The aggregate entry label intentionally uses the user-facing copy `恢复所有由本应用关闭的显示器…`; its confirmation and per-display states must use Recoverable Display terminology and explicitly distinguish closed, pending-confirmation, unresolved, and uncertain evidence.
 - Menu display commands are short-lived: refresh and re-resolve the row and expected hardware target before acting, then bind the coordinator request to that target.
@@ -41,7 +41,7 @@ The only writable configuration source after migration is JSON under `~/.config/
 
 - `config.json` — current validated configuration.
 - `config.last-good.json` — validated fallback generation.
-- `runtime-state.json` — current-boot app-disabled records, pending/committed disable journals, unresolved recovery-attempt journals, and failure suppression.
+- `runtime-state.json` — persistent automation pause plus current-boot app-disabled records, pending/committed disable journals, unresolved recovery-attempt journals, and failure suppression.
 
 On the first launch without either Display Steward configuration generation, move the former `~/.config/screen-manager` directory when present; otherwise import automatic mode, polling, hotkey, and built-in hardware identity from the former `com.anhoder.screen-manager` UserDefaults domain once. The legacy numeric display ID is never trusted. Once Display Steward JSON exists, changed legacy defaults are inert and are not rewritten or deleted.
 

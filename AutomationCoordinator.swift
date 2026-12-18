@@ -39,11 +39,6 @@ final class DispatchAutomationScheduler: AutomationScheduling {
     }
 }
 
-enum AutomationPauseReason: String, Equatable {
-    case manualDisplayAction
-    case explicit
-}
-
 enum RuntimeDiagnosticSeverity: String, Equatable {
     case info
     case warning
@@ -313,6 +308,9 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     private var isChangingColorMode = false
     private var colorCheck: AutomationScheduledTask?
     private var colorWatch: AutomationScheduledTask?
+    private var colorReadRetry: AutomationScheduledTask?
+    private var colorReadFailures: [EvaluatedDisplayKey: Int] = [:]
+    private var lastColorRead: [UInt32: (current: DisplayColorMode, count: Int)] = [:]
     private var colorNotBefore: Date?
     private var colorAttempts: [StableDisplayIdentity: [Date]] = [:]
     private var pendingColor: (display: EvaluatedDisplayKey, mode: DisplayColorMode)?
@@ -322,7 +320,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     private var geometryNotBefore: Date?
     private var geometryAttempts: [StableDisplayIdentity: [Date]] = [:]
     private var pendingGeometry: PendingGeometryChange?
-    private var manualTopologyBaseline: Set<String>?
 
     private struct PendingGeometryChange {
         let display: EvaluatedDisplayKey
@@ -330,7 +327,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         let expectedRotation: Double?
         let verificationFailure: String
     }
-    private var manualRecoverySelfTopologyChanges: Set<String>?
     private var automaticNotBefore: Date?
 
     var status: AutomationRuntimeStatus {
@@ -466,7 +462,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
             lastEvaluation: .empty,
             lastCycleAnalysis: nil,
             lastTrigger: nil,
-            pauseReason: nil,
+            pauseReason: loadedRuntimeState.pauseReason,
             diagnostics: diagnostics,
             configurationLoadSource: loadSource,
             activeProfile: loadedResult?.activeProfile,
@@ -480,9 +476,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     func start() {
         lock.lock()
         defer { lock.unlock() }
-        manualTopologyBaseline = nil
-        manualRecoverySelfTopologyChanges = nil
-        currentStatus.pauseReason = nil
         restartColorProtection(after: configuration.automatic.startupStabilizationSeconds)
         restartGeometryProtection(after: configuration.automatic.startupStabilizationSeconds)
         do {
@@ -514,6 +507,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     func handleWake() {
         lock.lock()
         defer { lock.unlock() }
+        resetColorReads()
         colorAttempts.removeAll()
         geometryAttempts.removeAll()
         scheduleColorCheck(after: max(debounceSeconds, configuration.automatic.wakeStabilizationSeconds))
@@ -527,6 +521,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         defer { lock.unlock() }
         scheduleColorCheck(after: debounceSeconds)
         scheduleGeometryCheck(after: debounceSeconds)
+        resetColorReads()
         handleObservedTrigger(trigger: "display-event", delay: debounceSeconds)
     }
 
@@ -677,9 +672,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         currentStatus.persistenceErrorDescription = activationErrorDescription
         currentStatus.activeProfile = activatedProfile
         currentStatus.configuration = activatedConfiguration
-        currentStatus.pauseReason = nil
-        manualTopologyBaseline = nil
-        manualRecoverySelfTopologyChanges = nil
         generation += 1
         pendingEvaluation?.cancel()
         pendingEvaluation = nil
@@ -708,6 +700,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
             )]
         } else {
             do {
+                try clearPause()
                 hardwareOutcome = try evaluateAndMaybeApply(
                     trigger: "profile-activation",
                     applyActions: true,
@@ -827,9 +820,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         currentStatus.configuration = configuration
         restartPolling()
         if applyImmediately {
-            currentStatus.pauseReason = nil
-            manualTopologyBaseline = nil
-            manualRecoverySelfTopologyChanges = nil
+            try clearPause()
             _ = try evaluateAndMaybeApply(trigger: "save-and-apply", applyActions: true)
         } else {
             publishStatus()
@@ -961,9 +952,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         restartPolling()
 
         if applyImmediately {
-            currentStatus.pauseReason = nil
-            manualTopologyBaseline = nil
-            manualRecoverySelfTopologyChanges = nil
+            try clearPause()
             _ = try evaluateAndMaybeApply(trigger: "save-and-apply", applyActions: true)
         } else {
             let snapshot = try observeAndNormalize()
@@ -977,7 +966,32 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         return currentStatus
     }
 
+    private func resetColorReads() {
+        colorReadRetry?.cancel()
+        colorReadRetry = nil
+        colorReadFailures.removeAll()
+        lastColorRead.removeAll()
+    }
+
+    // Coalesce both monitors and both UI surfaces. A read retry never submits a saved mode
+    // directly: the normal protection pass rechecks identity, timing and the write budget.
+    private func retryColorRead(for key: EvaluatedDisplayKey) {
+        let delays: [TimeInterval] = [0.4, 1, 2]
+        guard colorReadRetry == nil, let attempt = colorReadFailures[key], attempt < delays.count else { return }
+        colorReadRetry = scheduler.schedule(after: delays[attempt], repeating: nil) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            defer { self.lock.unlock() }
+            self.colorReadRetry = nil
+            guard !self.colorReadFailures.isEmpty else { return }
+            for failed in self.colorReadFailures.keys { self.colorReadFailures[failed, default: 0] += 1 }
+            if self.colorWatch != nil && self.colorCheck == nil { self.checkProtectedColors() }
+            self.publishStatus()
+        }
+    }
+
     private func stopColorProtection() {
+        resetColorReads()
         colorCheck?.cancel()
         colorCheck = nil
         colorWatch?.cancel()
@@ -1018,7 +1032,8 @@ final class AutomationCoordinator: DisplayManagingRuntime {
 
     // Submit at most one change per pass. A write can change the modes available on other displays.
     private func checkProtectedColors() {
-        guard settingsIsWritable, runtimeStateIsWritable, !isChangingColorMode else { return }
+        guard settingsIsWritable, runtimeStateIsWritable, !isChangingColorMode,
+              !isChangingGeometry, pendingGeometry == nil else { return }
         let snapshot: ObservedDisplaySnapshot
         do { snapshot = try adapter.observe(configuration: configuration, runtimeState: runtimeState) }
         catch { log("[COLOR] inventory failed: \(error.localizedDescription)"); return }
@@ -1117,7 +1132,24 @@ final class AutomationCoordinator: DisplayManagingRuntime {
                       && $0.stableIdentity == key.stableIdentity
               }) else { throw DisplayColorModeError.stale }
         guard let provider = adapter as? DisplayColorModeProviding else { throw DisplayColorModeError.unavailable }
-        return try provider.colorModeSession(for: key.runtimeID)
+        do {
+            let session = try provider.colorModeSession(for: key)
+            let modes = session.modes
+            let previous = lastColorRead[key.runtimeID]
+            if colorReadFailures.removeValue(forKey: key) != nil || previous?.current != modes.current
+                || previous?.count != modes.options.count {
+                log("[COLOR] display=\(key.runtimeID) current=\(modes.current) options=\(modes.options.count)")
+                lastColorRead[key.runtimeID] = (modes.current, modes.options.count)
+            }
+            return session
+        } catch let error as DisplayColorModeError {
+            if colorReadFailures[key] == nil {
+                log("[COLOR] display=\(key.runtimeID) read failed stage=\(error)")
+                colorReadFailures[key] = 0
+            }
+            if error.canRefresh { retryColorRead(for: key) }
+            throw error
+        }
     }
 
     private func submitColorMode(_ mode: DisplayColorMode, for key: EvaluatedDisplayKey) throws -> Bool {
@@ -1131,11 +1163,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         guard session.modes.current != mode else { return false }
         try session.select(mode)
         isChangingColorMode = true
-        if currentStatus.pauseReason != .explicit {
-            currentStatus.pauseReason = .manualDisplayAction
-            manualTopologyBaseline = onlineTopology(in: before)
-            manualRecoverySelfTopologyChanges = nil
-        }
+        pauseForManualAction()
         log("[COLOR] display=\(key.runtimeID) requested=\(mode)")
         return true
     }
@@ -1420,11 +1448,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         guard session.geometry.current != mode else { return false }
         try session.selectMode(mode)
         isChangingGeometry = true
-        if currentStatus.pauseReason != .explicit {
-            currentStatus.pauseReason = .manualDisplayAction
-            manualTopologyBaseline = onlineTopology(in: before)
-            manualRecoverySelfTopologyChanges = nil
-        }
+        pauseForManualAction()
         log("[GEOMETRY] display=\(key.runtimeID) requested mode=\(mode.logicalWidth)x\(mode.logicalHeight) refresh=\(mode.refreshRate)")
         return true
     }
@@ -1441,11 +1465,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         guard !Self.rotationMatches(session.geometry.rotationDegrees, degrees) else { return false }
         try session.selectRotation(degrees)
         isChangingGeometry = true
-        if currentStatus.pauseReason != .explicit {
-            currentStatus.pauseReason = .manualDisplayAction
-            manualTopologyBaseline = onlineTopology(in: before)
-            manualRecoverySelfTopologyChanges = nil
-        }
+        pauseForManualAction()
         log("[GEOMETRY] display=\(key.runtimeID) requested rotation=\(degrees)")
         return true
     }
@@ -1654,7 +1674,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
                 finishManualRecoveryFailure(
                     request: request,
                     snapshot: snapshot,
-                    baselineIsReliable: true,
                     message: "无法在恢复前持久化恢复证据：\(error.localizedDescription)"
                 )
                 throw AutomationCoordinatorError.actionFailed(error.localizedDescription)
@@ -1701,7 +1720,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
                 finishManualRecoveryFailure(
                     request: request,
                     snapshot: outcome.after,
-                    baselineIsReliable: true,
                     message: "显示器已在线，但恢复证据无法可靠持久化：\(error.localizedDescription)"
                 )
                 throw AutomationCoordinatorError.actionFailed(error.localizedDescription)
@@ -1716,7 +1734,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
                 finishManualRecoveryFailure(
                     request: request,
                     snapshot: snapshot,
-                    baselineIsReliable: true,
                     message: message
                 )
             }
@@ -1736,7 +1753,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
                 finishManualRecoveryFailure(
                     request: request,
                     snapshot: recoverySnapshot,
-                    baselineIsReliable: afterWasObserved,
                     message: failed.errorDescription ?? "The manual display recovery failed."
                 )
             } else if let safetyDiagnostic {
@@ -1758,15 +1774,11 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         currentStatus.lastEvaluation = evaluator.evaluate(configuration: configuration, snapshot: after)
         currentStatus.lastCycleAnalysis = cycleAnalyzer.analyze(configuration: configuration, initialSnapshot: after)
         currentStatus.lastTrigger = recoveryTarget == nil ? "manual" : "manual-recovery"
-        if safetyDiagnostic == nil {
-            currentStatus.pauseReason = .manualDisplayAction
-            manualTopologyBaseline = onlineTopology(in: after)
-            manualRecoverySelfTopologyChanges = nil
-        }
+        pauseForManualAction()
         currentStatus.diagnostics = baseDiagnostics + [safetyDiagnostic ?? RuntimeDiagnostic(
             severity: .info,
             code: .automationPaused,
-            message: "Automation is paused until online display identity topology changes, Resume is chosen, the app restarts, or Save and Apply is used."
+            message: "Automation is paused after a manual display action. Reconnecting displays does not resume it."
         )]
         publishStatus()
         return currentStatus
@@ -1795,10 +1807,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     func restoreDisplays(_ plan: DisplayRecoveryPlan) -> DisplayRecoveryBatchResult {
         lock.lock()
         defer { lock.unlock() }
-
-        currentStatus.pauseReason = .manualDisplayAction
-        manualTopologyBaseline = nil
-        manualRecoverySelfTopologyChanges = nil
 
         let snapshot: ObservedDisplaySnapshot
         do {
@@ -1841,7 +1849,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         }
 
         var finalSnapshot = snapshot
-        var finalSnapshotIsReliable = true
         let requests = actionableTargets.map {
             DisplayActionRequest(display: $0.display, action: .enable)
         }
@@ -1931,7 +1938,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
             } catch {
                 let committedUnknown = isCommittedUnknown(error)
                 let disposition: DisplayRecoveryDisposition = committedUnknown ? .uncertain : .unresolved
-                if committedUnknown { finalSnapshotIsReliable = false }
                 for target in actionableTargets {
                     itemResults[target.display] = DisplayRecoveryItemResult(
                         target: target,
@@ -1943,7 +1949,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
                 }
                 if let observed = try? adapter.observe(configuration: configuration, runtimeState: runtimeState) {
                     finalSnapshot = observed
-                    finalSnapshotIsReliable = !committedUnknown
                 }
             }
         }
@@ -1955,19 +1960,49 @@ final class AutomationCoordinator: DisplayManagingRuntime {
                 explanation: "该显示器没有可执行的恢复请求。"
             )
         }
-        return finishDisplayRecovery(
-            items: items,
-            snapshot: finalSnapshot,
-            baselineIsReliable: finalSnapshotIsReliable
-        )
+        return finishDisplayRecovery(items: items, snapshot: finalSnapshot)
+    }
+
+    private func pauseForManualAction() {
+        if !currentStatus.isPaused { setPause(.manualDisplayAction) }
+    }
+
+    private func setPause(_ reason: AutomationPauseReason) {
+        currentStatus.pauseReason = reason
+        guard runtimeState.pauseReason != reason else { return }
+        runtimeState.pauseReason = reason
+        guard runtimeStateIsWritable else { return }
+        do {
+            try runtimeStateStore.save(runtimeState)
+        } catch {
+            recordRuntimeStatePersistenceFailure(error)
+            currentStatus.diagnostics = baseDiagnostics
+            log("[STATE] could not persist automation pause: \(error.localizedDescription)")
+        }
+    }
+
+    // Never run rules after a failed resume: the next launch would still be paused.
+    private func clearPause() throws {
+        if runtimeState.pauseReason != nil {
+            var updated = runtimeState
+            updated.pauseReason = nil
+            do {
+                try runtimeStateStore.save(updated)
+            } catch {
+                recordRuntimeStatePersistenceFailure(error)
+                currentStatus.diagnostics = baseDiagnostics
+                publishStatus()
+                throw error
+            }
+            runtimeState = updated
+        }
+        currentStatus.pauseReason = nil
     }
 
     func pause() {
         lock.lock()
         defer { lock.unlock() }
-        currentStatus.pauseReason = .explicit
-        manualTopologyBaseline = nil
-        manualRecoverySelfTopologyChanges = nil
+        setPause(.explicit)
         currentStatus.diagnostics = baseDiagnostics + [RuntimeDiagnostic(
             severity: .info,
             code: .automationPaused,
@@ -1982,13 +2017,11 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         defer { lock.unlock() }
         do {
             try recoverRuntimeStatePersistenceIfNeeded()
+            try clearPause()
         } catch {
             log("[STATE] resume blocked until runtime state can be persisted: \(error.localizedDescription)")
             return
         }
-        currentStatus.pauseReason = nil
-        manualTopologyBaseline = nil
-        manualRecoverySelfTopologyChanges = nil
         do {
             try evaluateAndMaybeApply(trigger: "resume", applyActions: true)
         } catch {
@@ -2055,7 +2088,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
             let snapshot = try observeAndNormalize()
             currentStatus.inventory = snapshot
             logInventory(trigger: trigger, snapshot: snapshot)
-            resumeManualPauseIfTopologyChanged(snapshot)
             if configuration.automatic.isEnabled {
                 scheduleEvaluation(after: delay, trigger: trigger)
             }
@@ -2098,29 +2130,13 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         }
     }
 
-    private func resumeManualPauseIfTopologyChanged(_ snapshot: ObservedDisplaySnapshot) {
-        guard currentStatus.pauseReason == .manualDisplayAction else { return }
-        let observedTopology = onlineTopology(in: snapshot)
-        guard let baseline = manualTopologyBaseline else {
-            manualTopologyBaseline = observedTopology
-            manualRecoverySelfTopologyChanges = nil
-            log("[AUTO] established a post-recovery topology baseline while keeping automation paused")
-            return
-        }
-        let changes = observedTopology.symmetricDifference(baseline)
-        guard !changes.isEmpty else { return }
-        if let recoveryChanges = manualRecoverySelfTopologyChanges,
-           changes.isSubset(of: recoveryChanges) {
-            manualTopologyBaseline = observedTopology
-            let remaining = recoveryChanges.subtracting(changes)
-            manualRecoverySelfTopologyChanges = remaining.isEmpty ? nil : remaining
-            log("[AUTO] recovery-generated topology change kept automation paused")
-            return
-        }
-        currentStatus.pauseReason = nil
-        manualTopologyBaseline = nil
-        manualRecoverySelfTopologyChanges = nil
-        log("[AUTO] manual pause ended after an actual online identity topology change")
+    // A manual disable can leave only the virtual framebuffer after unplugging a dock.
+    // Keep the pause; only allow a planned restore of an app-disabled built-in display.
+    private func pausedSafetyTarget(in snapshot: ObservedDisplaySnapshot) -> EvaluatedDisplayKey? {
+        guard !snapshot.displays.contains(where: { $0.state.isOnline && !$0.family.isVirtual }) else { return nil }
+        return recoveryPlan(for: snapshot).targets.first {
+            $0.isBuiltIn && $0.evidence == .disabledByApplication && $0.observedState == .disabledByThisAppConnectionUnknown
+        }?.display
     }
 
     @discardableResult
@@ -2208,7 +2224,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
 
         guard applyActions,
               (forceActions || configuration.automatic.isEnabled),
-              currentStatus.pauseReason == nil else {
+              !currentStatus.isPaused || pausedSafetyTarget(in: snapshot) != nil else {
             if currentStatus.pauseReason != nil {
                 diagnostics.append(RuntimeDiagnostic(
                     severity: .info,
@@ -2308,6 +2324,10 @@ final class AutomationCoordinator: DisplayManagingRuntime {
                 reconcileRecoveryEvidence: reconcileRecoveryEvidence,
                 allowedProfileActionIntents: allowedActionIntents
             )
+            if currentStatus.isPaused {
+                guard let target = pausedSafetyTarget(in: freshSnapshot) else { break }
+                requests.removeAll { $0.action != .enable || $0.display != target }
+            }
             requests.removeAll { request in
                 guard settledActions[request.display] == request.action,
                       let observed = freshSnapshot.displays.first(where: {
@@ -2739,6 +2759,8 @@ final class AutomationCoordinator: DisplayManagingRuntime {
 
     private func beginRecoveryAttempts(_ requests: [DisplayActionRequest]) throws {
         var updated = runtimeState
+        // Journal the pause with the recovery attempt, before the hardware change.
+        updated.pauseReason = currentStatus.pauseReason ?? .manualDisplayAction
         for request in requests where request.action == .enable {
             let evidence = AppDisabledDisplayRecord(
                 runtimeID: request.display.runtimeID,
@@ -2757,6 +2779,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         guard updated != runtimeState else { return }
         try runtimeStateStore.save(updated)
         runtimeState = updated
+        currentStatus.pauseReason = updated.pauseReason
         runtimeStateIsWritable = true
     }
 
@@ -2813,9 +2836,9 @@ final class AutomationCoordinator: DisplayManagingRuntime {
 
     private func finishDisplayRecovery(
         items: [DisplayRecoveryItemResult],
-        snapshot: ObservedDisplaySnapshot,
-        baselineIsReliable: Bool = true
+        snapshot: ObservedDisplaySnapshot
     ) -> DisplayRecoveryBatchResult {
+        pauseForManualAction()
         let result = DisplayRecoveryBatchResult(items: items)
         currentStatus.inventory = snapshot
         currentStatus.recoveryPlan = recoveryPlan(for: snapshot)
@@ -2823,20 +2846,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         currentStatus.lastEvaluation = evaluator.evaluate(configuration: configuration, snapshot: snapshot)
         currentStatus.lastCycleAnalysis = cycleAnalyzer.analyze(configuration: configuration, initialSnapshot: snapshot)
         currentStatus.lastTrigger = "manual-recovery"
-        currentStatus.pauseReason = .manualDisplayAction
-        if baselineIsReliable {
-            manualTopologyBaseline = onlineTopology(in: snapshot)
-            manualRecoverySelfTopologyChanges = nil
-        } else {
-            let baseline = onlineTopology(in: snapshot)
-            manualTopologyBaseline = baseline
-            let expectedChanges = Set(items.compactMap { item -> String? in
-                guard item.disposition == .uncertain else { return nil }
-                let identity = topologyIdentity(for: item.target.display)
-                return baseline.contains(identity) ? nil : identity
-            })
-            manualRecoverySelfTopologyChanges = expectedChanges.isEmpty ? nil : expectedChanges
-        }
 
         let restored = items.filter { $0.disposition == .restored }.count
         let unresolved = items.filter { $0.disposition == .unresolved }.count
@@ -2865,7 +2874,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
     private func finishManualRecoveryFailure(
         request: DisplayActionRequest,
         snapshot: ObservedDisplaySnapshot,
-        baselineIsReliable: Bool,
         message: String
     ) {
         currentStatus.inventory = snapshot
@@ -2873,13 +2881,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
         currentStatus.lastEvaluation = evaluator.evaluate(configuration: configuration, snapshot: snapshot)
         currentStatus.lastCycleAnalysis = cycleAnalyzer.analyze(configuration: configuration, initialSnapshot: snapshot)
         currentStatus.lastTrigger = "manual-recovery"
-        currentStatus.pauseReason = .manualDisplayAction
-        let baseline = onlineTopology(in: snapshot)
-        manualTopologyBaseline = baseline
-        let identity = topologyIdentity(for: request.display)
-        manualRecoverySelfTopologyChanges = !baselineIsReliable && !baseline.contains(identity)
-            ? [identity]
-            : nil
+        pauseForManualAction()
         currentStatus.diagnostics = baseDiagnostics + [RuntimeDiagnostic(
             severity: .error,
             code: .actionFailed,
@@ -2985,9 +2987,7 @@ final class AutomationCoordinator: DisplayManagingRuntime {
               disableRequests.contains(where: { $0.action == .disable }),
               outcome.after.activeCount == 0 else { return nil }
 
-        currentStatus.pauseReason = .explicit
-        manualTopologyBaseline = nil
-        manualRecoverySelfTopologyChanges = nil
+        setPause(.explicit)
         let candidates = disableRequests.filter { request in
             request.action == .disable
                 && outcome.after.displays.first(where: {
@@ -3138,20 +3138,8 @@ final class AutomationCoordinator: DisplayManagingRuntime {
             try runtimeStateStore.save(runtimeState)
             runtimeStateIsWritable = true
         } catch {
-            runtimeStateIsWritable = false
-            if automaticEnabledAfterRuntimeRecovery == nil {
-                automaticEnabledAfterRuntimeRecovery = configuration.automatic.isEnabled
-            }
-            configuration.automatic.isEnabled = false
-            currentStatus.configuration = configuration
-            restartPolling()
-            currentStatus.pauseReason = .explicit
-            baseDiagnostics.append(RuntimeDiagnostic(
-                severity: .error,
-                code: .statePersistenceFailed,
-
-                message: "Runtime state could not be saved; automation was disabled: \(error.localizedDescription)"
-            ))
+            recordRuntimeStatePersistenceFailure(error)
+            setPause(.explicit)
             currentStatus.diagnostics = baseDiagnostics
             publishStatus()
             throw error
@@ -3196,22 +3184,6 @@ final class AutomationCoordinator: DisplayManagingRuntime {
 
     private func suppressionTarget(for display: EvaluatedDisplayKey) -> DisplayTarget {
         display.stableIdentity.map(DisplayTarget.exact) ?? .family(display.family)
-    }
-    private func topologyIdentity(for display: EvaluatedDisplayKey) -> String {
-        if let identity = display.stableIdentity {
-            return "exact:\(identity.family.vendorID):\(identity.family.modelID):\(identity.serialNumber)"
-        }
-        return "boot:\(display.runtimeID):\(display.family.vendorID):\(display.family.modelID)"
-    }
-
-    private func onlineTopology(in snapshot: ObservedDisplaySnapshot) -> Set<String> {
-        Set(snapshot.displays.compactMap { display in
-            guard display.state.isOnline, let runtimeID = display.runtimeID else { return nil }
-            if let identity = display.stableIdentity {
-                return "exact:\(identity.family.vendorID):\(identity.family.modelID):\(identity.serialNumber)"
-            }
-            return "boot:\(runtimeID):\(display.family.vendorID):\(display.family.modelID)"
-        })
     }
 
     private func refreshCatalogStatus() {
