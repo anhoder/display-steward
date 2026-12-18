@@ -1434,7 +1434,7 @@ private enum Phase1TestMain {
         runner.run("stale boot runtime state is downgraded without trusting IDs") {
             try withTemporaryDirectory { root in
                 let oldStore = RuntimeStateStore(rootURL: root, bootIdentifierProvider: { "boot-old" })
-                let oldState = RuntimeState(
+                var oldState = RuntimeState(
                     schemaVersion: RuntimeState.currentSchemaVersion,
                     bootIdentifier: "boot-old",
                     appDisabledDisplays: [.init(runtimeID: 44, stableIdentity: externalIdentity1, family: externalFamily)],
@@ -1447,12 +1447,15 @@ private enum Phase1TestMain {
                         lastError: "failure"
                     )]
                 )
+                oldState.pauseReason = .explicit
                 try oldStore.save(oldState)
 
                 let newStore = RuntimeStateStore(rootURL: root, bootIdentifierProvider: { "boot-new" })
                 let loaded = try newStore.load()
                 try expect(loaded.discardedStaleBootState, "boot mismatch should be surfaced")
-                try expectEqual(loaded.state, .empty(bootIdentifier: "boot-new"), "stale boot-scoped fields must be cleared")
+                var expected = RuntimeState.empty(bootIdentifier: "boot-new")
+                expected.pauseReason = .explicit
+                try expectEqual(loaded.state, expected, "only the pause may survive a new boot")
                 let persisted = try JSONDecoder().decode(RuntimeState.self, from: Data(contentsOf: newStore.runtimeStateURL))
                 try expectEqual(persisted.bootIdentifier, "boot-old", "stale-state load must not silently rewrite disk")
             }

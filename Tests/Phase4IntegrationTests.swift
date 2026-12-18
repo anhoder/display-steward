@@ -851,6 +851,23 @@ private enum Phase4IntegrationTests {
             }
         }
 
+        runner.run("menu offers Resume immediately after relaunch and Pause after a durable resume") {
+            try withTemporaryDirectory { root in
+                try ConfigurationStore(rootURL: root, legacyDefaults: nil).save(stableConfiguration(automatic: true))
+                let adapter = IntegrationAdapter(displays: [])
+                let first = try coordinator(root: root, adapter: adapter)
+                try PresentationText.menu(status: first.status).automationAction.perform(on: first) { false }
+                let second = try coordinator(root: root, adapter: adapter)
+                second.start()
+                let action = PresentationText.menu(status: second.status).automationAction
+                try equal(action, .resume, "relaunch lost the menu pause")
+                try action.perform(on: second) { false }
+                second.stop()
+                let third = try coordinator(root: root, adapter: adapter)
+                try equal(PresentationText.menu(status: third.status).automationAction, .pause, "resume was not durable")
+            }
+        }
+
         runner.run("dirty guard cancellation blocks the status-menu Automation toggle") {
             try withTemporaryDirectory { root in
                 let store = ConfigurationStore(rootURL: root, legacyDefaults: nil)

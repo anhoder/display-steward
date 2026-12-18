@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Color choices refresh after switching display cables. A temporarily unavailable signal no longer leaves the Settings picker disabled.
+- Display switches align with the right edge of the status menu even when a long menu item widens it.
+- Paused automation stays paused after reconnecting displays, relaunching Display Steward or restarting the Mac.
+- Color choices refresh after switching cables or reconnecting two monitors in a different order. A temporarily unavailable signal no longer leaves the Settings picker disabled.
 - Menu bar and Settings switches now draw an explicit accent-colored on track instead of relying on AppKit's inactive-window gray styling, so an enabled display switch is visibly on.
 
 ### Added

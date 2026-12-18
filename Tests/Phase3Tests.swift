@@ -512,6 +512,30 @@ runner.run("menu enablement follows truthful actionable states") {
     try expect(menu.displays.first(where: { $0.runtimeID == 2 })?.rowDetail.contains("连接未知") == true, "app-disabled menu row implied physical connection")
 }
 
+runner.run("display switches share a trailing edge across menu widths and long names") {
+    _ = NSApplication.shared
+    let runtime = FakeRuntime(displays: [
+        display(1, builtInIdentity, builtIn: true, state: .disabledByThisAppConnectionUnknown, name: "内建视网膜显示器"),
+        display(2, externalIdentity, builtIn: false, main: true, state: .active, name: "G27H7Pro")
+    ])
+    for var row in PresentationText.menu(status: runtime.status).displays where row.runtimeID != nil {
+        if row.isMain { row.alias = String(repeating: "长显示器名称", count: 12) }
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: InterfaceMetrics.menuMinimumWidth, height: 46))
+        let header = makeDisplayMenuHeader(row: row, switchTarget: nil, switchAction: nil)
+        host.addSubview(header)
+        guard let toggle = allSubviews(of: header).compactMap({ $0 as? DisplayMenuSwitch }).first else {
+            throw Failure(description: "display switch missing")
+        }
+        for width: CGFloat in [420, 320] {
+            host.setFrameSize(NSSize(width: width, height: host.frame.height))
+            host.layoutSubtreeIfNeeded()
+            let frame = toggle.convert(toggle.bounds, to: host)
+            try equal(frame.width, toggle.intrinsicContentSize.width, "switch changed width to fit its name")
+            try equal(width - frame.maxX, InterfaceMetrics.space3, "switch did not follow the menu edge")
+        }
+    }
+}
+
 runner.run("aliases persist and referenced history cannot be forgotten") {
     var configuration = baseConfiguration()
     configuration.rules[0].conditions = [.familyState(family: externalFamily, state: .notObserved)]

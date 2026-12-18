@@ -53,11 +53,17 @@ struct FailureSuppressionRecord: Codable, Equatable {
     var lastError: String
 }
 
+enum AutomationPauseReason: String, Codable, Equatable {
+    case manualDisplayAction
+    case explicit
+}
+
 struct RuntimeState: Codable, Equatable {
     static let currentSchemaVersion = 1
 
     var schemaVersion: Int
     var bootIdentifier: String
+    var pauseReason: AutomationPauseReason?
     var appDisabledDisplays: [AppDisabledDisplayRecord]
     var pendingDisableDisplays: [PendingDisableRecord]
     var pendingRecoveryDisplays: [AppDisabledDisplayRecord]
@@ -85,6 +91,7 @@ struct RuntimeState: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion
         case bootIdentifier
+        case pauseReason
         case appDisabledDisplays
         case pendingDisableDisplays
         case pendingRecoveryDisplays
@@ -106,6 +113,7 @@ struct RuntimeState: Codable, Equatable {
                 forKey: .pendingRecoveryDisplays
             ) ?? []
         )
+        pauseReason = try container.decodeIfPresent(AutomationPauseReason.self, forKey: .pauseReason)
     }
 
     private static func decodePendingRecords(
@@ -130,6 +138,7 @@ struct RuntimeState: Codable, Equatable {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(schemaVersion, forKey: .schemaVersion)
         try container.encode(bootIdentifier, forKey: .bootIdentifier)
+        try container.encodeIfPresent(pauseReason, forKey: .pauseReason)
         try container.encode(appDisabledDisplays, forKey: .appDisabledDisplays)
         try container.encode(pendingDisableDisplays, forKey: .pendingDisableDisplays)
         try container.encode(pendingRecoveryDisplays, forKey: .pendingRecoveryDisplays)
@@ -325,8 +334,11 @@ final class RuntimeStateStore {
         let data = try Data(contentsOf: runtimeStateURL)
         let persisted = try decoder.decode(RuntimeState.self, from: data)
         if persisted.bootIdentifier != bootIdentifier {
+            // Pausing is user intent, not a boot-scoped hardware handle.
+            var fresh = RuntimeState.empty(bootIdentifier: bootIdentifier)
+            fresh.pauseReason = persisted.pauseReason
             return RuntimeStateLoadResult(
-                state: .empty(bootIdentifier: bootIdentifier),
+                state: fresh,
                 discardedStaleBootState: true,
                 fileWasMissing: false,
                 importedLegacyMarker: false

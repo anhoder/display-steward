@@ -117,6 +117,44 @@ private final class Clock: AutomationScheduling {
     }
 }
 
+@objcMembers private final class SignalAttributes: NSObject {
+    let manufacturerID = externalFamily.vendorID
+    let productID = externalFamily.modelID
+    let serialNumber: UInt32
+    init(_ serial: UInt32) { serialNumber = serial }
+}
+
+@objcMembers private final class SignalMode: NSObject {
+    let width: Int
+    let height: Int
+    let refreshRate: Double
+    let bitDepth = 10
+    let colorMode: String
+    let hdrMode = "SDR"
+
+    init(_ hz: Double, _ encoding: String) {
+        width = hz == 0 ? 0 : 3840
+        height = hz == 0 ? 0 : 2160
+        refreshRate = hz
+        colorMode = encoding
+    }
+}
+
+@objcMembers private final class SignalDisplay: NSObject {
+    let displayId: UInt32
+    var externalDisplayAttributes: SignalAttributes
+    var currentMode = SignalMode(0, "auto")
+    var availableModes: [SignalMode] = []
+    var onUpdate: ((SignalDisplay) -> Void)?
+
+    init(_ id: UInt32, _ identity: StableDisplayIdentity) {
+        displayId = id
+        externalDisplayAttributes = SignalAttributes(identity.serialNumber)
+    }
+
+    func update() { onUpdate?(self) }
+}
+
 private final class FakeAdapter: DisplayRuntimeAdapting, DisplayColorModeProviding, DisplayModeProviding {
     var signals: [UInt32: DisplayColorModes] = [:]
     var submittedModes: [DisplayColorMode] = []
@@ -127,8 +165,9 @@ private final class FakeAdapter: DisplayRuntimeAdapting, DisplayColorModeProvidi
     var acceptGeometryMode = true
     var acceptGeometryRotation = true
 
-    func colorModeSession(for runtimeID: UInt32) throws -> DisplayColorModeSession {
-        guard let modes = signals[runtimeID] else { throw DisplayColorModeError.unavailable }
+    func colorModeSession(for key: EvaluatedDisplayKey) throws -> DisplayColorModeSession {
+        let runtimeID = key.runtimeID
+        guard let modes = signals[runtimeID] else { throw DisplayColorModeError.currentMissing }
         return DisplayColorModeSession(modes: modes) { mode in
             self.submittedModes.append(mode)
             if self.acceptMode {
@@ -617,6 +656,113 @@ private enum Phase2Tests {
             try expect(f.adapter.transactions.isEmpty, "color protection ran enable/disable actions")
         }
 
+        runner.run("color lookup prefers the current connector over stale copies of the same monitor") {
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            let live = SignalDisplay(3, external1)
+            let old = SignalDisplay(2, external1)
+            let older = SignalDisplay(1, external1)
+            for records in [[old, live], [live, old], [older, old, live]] {
+                let matched = try CoreGraphicsDisplayAdapter.colorDisplay(for: key, in: records)
+                try expect(matched === live, "stale connector hid the current display's color modes")
+            }
+            do {
+                _ = try CoreGraphicsDisplayAdapter.colorDisplay(for: key, in: [live, SignalDisplay(3, external1)])
+                throw Failure(description: "indistinguishable signal records were treated as a safe target")
+            } catch DisplayColorModeError.ambiguous {}
+        }
+
+        runner.run("color lookup rejects a recycled ID and ambiguous physical matches") {
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            let other = SignalDisplay(3, external2)
+            let target = SignalDisplay(7, external1)
+            let matched = try CoreGraphicsDisplayAdapter.colorDisplay(for: key, in: [other, target])
+            try expect(matched === target, "color settings followed the recycled runtime ID")
+            do {
+                _ = try CoreGraphicsDisplayAdapter.colorDisplay(for: key, in: [other])
+                throw Failure(description: "wrong serial accepted")
+            } catch DisplayColorModeError.displayMissing {}
+            do {
+                _ = try CoreGraphicsDisplayAdapter.colorDisplay(for: key, in: [target, SignalDisplay(8, external1)])
+                throw Failure(description: "two devices with the same identity were silently conflated")
+            } catch DisplayColorModeError.ambiguous {}
+        }
+
+        runner.run("dual reconnect refreshes a zero-mode connector and a reused ID before matching signals") {
+            let first = SignalDisplay(2, external1)
+            let second = SignalDisplay(3, external1)
+            second.currentMode = SignalMode(160, "RGBFullRange")
+            let rgb = "RGBFullRange", yuv = "YCbCr444LimitedRange"
+            first.onUpdate = { display in
+                display.currentMode = SignalMode(120, yuv)
+                display.availableModes = [display.currentMode, SignalMode(120, rgb)]
+            }
+            second.onUpdate = { display in
+                display.externalDisplayAttributes = SignalAttributes(external2.serialNumber)
+                display.currentMode = SignalMode(60, rgb)
+                display.availableModes = [display.currentMode, SignalMode(60, yuv)]
+            }
+            func read(_ id: UInt32, _ identity: StableDisplayIdentity, _ hz: Double) throws -> DisplayColorModes {
+                let key = EvaluatedDisplayKey(runtimeID: id, stableIdentity: identity, family: externalFamily)
+                return try CoreGraphicsDisplayAdapter.colorModeSession(for: key, refreshRate: hz) { _ in
+                    [first, second]
+                }.modes
+            }
+            let primary = try read(2, external1, 120)
+            try equal(primary.options.map(\.encoding), [yuv, rgb], "zero-mode connector hid the primary choices")
+            try equal(second.currentMode.refreshRate, 160, "refresh touched an unrelated connector")
+            let secondary = try read(3, external2, 60)
+            try equal(secondary.options.map(\.encoding), [rgb, yuv], "reused ID hid the secondary choices")
+            try equal(secondary.current.refreshMilliHz, 60000, "secondary retained the previous screen's timing")
+            first.onUpdate = { $0.currentMode = SignalMode(0, "auto") }
+            try equal(try read(2, external1, 120).current.encoding, yuv, "healthy signal was unnecessarily refreshed")
+            do {
+                _ = try read(3, absent, 60)
+                throw Failure(description: "refresh bypassed hardware identity checks")
+            } catch DisplayColorModeError.displayMissing {}
+        }
+
+        runner.run("same-rate swapped screens refresh before trusting the old identity match") {
+            let key = EvaluatedDisplayKey(runtimeID: 2, stableIdentity: external1, family: externalFamily)
+            let previous = SignalDisplay(3, external1)
+            previous.currentMode = SignalMode(60, "RGBFullRange")
+            let live = SignalDisplay(2, external2)
+            live.currentMode = SignalMode(60, "YCbCr444LimitedRange")
+            live.onUpdate = { $0.externalDisplayAttributes = SignalAttributes(external1.serialNumber) }
+            let session = try CoreGraphicsDisplayAdapter.colorModeSession(for: key, refreshRate: 60) { _ in
+                [previous, live]
+            }
+            try equal(session.modes.current.encoding, "YCbCr444LimitedRange", "read the former connector's signal")
+        }
+
+        runner.run("color menu recovers after a late current mode without repeated lock writes") {
+            let f = try fixture(config([], automatic: false), [display(3, external1, externalFamily)])
+            defer { f.coordinator.stop(); try? FileManager.default.removeItem(at: f.root) }
+            let key = EvaluatedDisplayKey(runtimeID: 3, stableIdentity: external1, family: externalFamily)
+            let rgb = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 60000, bitDepth: 8, encoding: "RGBFullRange", dynamicRange: "SDR")
+            let yuv = DisplayColorMode(width: 3840, height: 2160, refreshMilliHz: 60000, bitDepth: 8, encoding: "YCbCr444LimitedRange", dynamicRange: "SDR")
+            f.coordinator.start()
+            var shown: [DisplayColorMode] = []
+            f.coordinator.onStatusChange = { shown = (try? f.coordinator.colorModes(for: key).options) ?? [] }
+            defer { f.coordinator.onStatusChange = nil }
+            f.coordinator.handleDisplayEvent()
+            f.clock.advance(1.1)
+            try equal(shown, [], "missing signal offered a mode")
+            f.adapter.signals[3] = DisplayColorModes(current: rgb, available: [rgb, yuv])
+            f.clock.advance(0.6)
+            try equal(shown, [rgb, yuv], "unlocked menu waited for a second hotplug")
+            try f.coordinator.setColorPreference(rgb.preference, for: key)
+            f.adapter.signals[3] = nil
+            f.coordinator.handleDisplayEvent()
+            f.clock.advance(1.1)
+            try expect(f.adapter.submittedModes.isEmpty, "a failed read replayed a cached mode")
+            f.adapter.signals[3] = DisplayColorModes(current: yuv, available: [rgb, yuv])
+            f.clock.advance(2.5)
+            try equal(f.adapter.submittedModes, [rgb], "lock did not recover before the periodic watch")
+            f.clock.advance(16)
+            try equal(f.adapter.submittedModes, [rgb], "read recovery repeatedly wrote a confirmed mode")
+            try equal(f.coordinator.status.colorWarnings[external1], nil, "warning persisted after a successful read")
+        }
+
         runner.run("unavailable preference preserves signal unless fallback opted in and returns when supported") {
             let f = try fixture(config([], automatic: false), [display(3, external1, externalFamily)])
             defer { try? FileManager.default.removeItem(at: f.root) }
@@ -921,7 +1067,7 @@ private enum Phase2Tests {
             try expect(finalState.appDisabledDisplays.isEmpty, "confirmed automatic re-enable did not retire app-disabled evidence")
         }
 
-        runner.run("manual pause topology resume master off and save-apply semantics") {
+        runner.run("manual pause survives topology changes until Save and Apply; master off stays off") {
             let noAction = config([makeRule("none", actions: [.init(target: .exact(builtIn), action: .noAction)])])
             let value = try fixture(noAction, [display(1, builtIn, builtInFamily, builtIn: true, main: true), display(2, external1, externalFamily)])
             defer { try? FileManager.default.removeItem(at: value.root) }
@@ -931,10 +1077,11 @@ private enum Phase2Tests {
             try equal(value.coordinator.status.pauseReason, .manualDisplayAction, "self event resumed manual pause")
             value.adapter.add(display(3, external2, externalFamily))
             value.coordinator.handleDisplayEvent()
-            try equal(value.coordinator.status.pauseReason, nil, "actual topology change did not resume")
+            try equal(value.coordinator.status.pauseReason, .manualDisplayAction, "adding a screen resumed automation")
             _ = try value.coordinator.performManualAction(runtimeID: 3, action: .disable)
             _ = try value.coordinator.updateConfiguration(noAction, applyImmediately: true)
             try expect(!value.coordinator.status.isPaused, "Save and Apply did not end pause")
+            try equal(try value.stateStore.load().state.pauseReason, nil, "Save and Apply left a saved pause")
 
             let off = try fixture(
                 config([makeRule("disable", actions: [.init(target: .exact(builtIn), action: .disable)])], automatic: false),
@@ -943,6 +1090,100 @@ private enum Phase2Tests {
             defer { try? FileManager.default.removeItem(at: off.root) }
             off.coordinator.start(); off.clock.advance(0)
             try expect(off.adapter.transactions.isEmpty, "master off still applied actions")
+        }
+
+        runner.run("explicit and manual pauses survive unplug, reconnect, wake and a pending rule until Resume") {
+            for explicit in [false, true] {
+                let disable = makeRule("close built-in", actions: [.init(target: .exact(builtIn), action: .disable)])
+                let value = try fixture(config([disable]), [
+                    display(1, builtIn, builtInFamily, builtIn: true), display(2, external1, externalFamily, main: true),
+                    display(3, external2, externalFamily)
+                ])
+                defer { value.coordinator.stop(); try? FileManager.default.removeItem(at: value.root) }
+                value.coordinator.start(); value.clock.advance(0)
+                if explicit { value.coordinator.pause() }
+                value.adapter.enableStates[1] = .active
+                try value.coordinator.performManualAction(runtimeID: 1, action: .enable)
+                let before = value.adapter.transactions
+                value.adapter.setState(nil, runtimeID: 3)
+                value.coordinator.handleDisplayEvent(); value.clock.advance(2)
+                value.adapter.add(display(4, external2, externalFamily))
+                value.coordinator.handleDisplayEvent(); value.coordinator.handleWake(); value.clock.advance(5)
+                try equal(value.coordinator.status.inventory.activeCount, 3, "paused inventory did not follow reconnection")
+                try equal(value.coordinator.status.pauseReason, explicit ? .explicit : .manualDisplayAction, "pause was lost or overwritten")
+                try equal(value.adapter.transactions, before, "rule closed the built-in while paused")
+                value.coordinator.resume()
+                try equal(value.adapter.transactions.last?.first?.action, .disable, "Resume did not reapply the rule")
+            }
+        }
+
+        runner.run("explicit and manual pauses survive restart before startup rules, and Resume clears them durably") {
+            for explicit in [true, false] {
+                let disable = makeRule("close built-in", actions: [.init(target: .exact(builtIn), action: .disable)])
+                let f = try fixture(config([disable]), [display(1, builtIn, builtInFamily, builtIn: true), display(2, external1, externalFamily)])
+                defer { try? FileManager.default.removeItem(at: f.root) }
+                if explicit {
+                    f.coordinator.pause()
+                } else {
+                    f.coordinator.start(); f.clock.advance(0)
+                    f.adapter.enableStates[1] = .active
+                    try f.coordinator.performManualAction(runtimeID: 1, action: .enable)
+                }
+                f.coordinator.stop()
+                func restart() throws -> AutomationCoordinator {
+                    try AutomationCoordinator(configurationStore: f.configurationStore, runtimeStateStore: f.stateStore,
+                                              adapter: f.adapter, scheduler: f.clock)
+                }
+                let before = f.adapter.transactions
+                let restarted = try restart()
+                restarted.start(); f.clock.advance(4)
+                restarted.handleDisplayEvent(); restarted.handleWake(); f.clock.advance(4)
+                try equal(restarted.status.pauseReason, explicit ? .explicit : .manualDisplayAction, "restart forgot the pause reason")
+                try expect(restarted.status.configuration.automatic.isEnabled, "pausing disabled the saved Profile")
+                try equal(f.adapter.transactions, before, "startup applied a paused rule")
+                restarted.resume()
+                try equal(f.adapter.transactions.last?.first?.action, .disable, "Resume failed to apply the rule")
+                restarted.stop()
+                let resumed = try restart()
+                try expect(!resumed.status.isPaused, "old pause returned after Resume")
+            }
+        }
+
+        runner.run("failed pause clear cannot apply rules or forget the saved pause") {
+            let disable = makeRule("close built-in", actions: [.init(target: .exact(builtIn), action: .disable)])
+            let f = try fixture(config([disable]), [display(1, builtIn, builtInFamily, builtIn: true), display(2, external1, externalFamily)])
+            defer { try? FileManager.default.removeItem(at: f.root) }
+            f.coordinator.pause()
+            var blocked = true
+            let store = RuntimeStateStore(rootURL: f.root, legacyDefaults: nil, bootIdentifierProvider: { "boot" }, saveOverride: { state in
+                if blocked && state.pauseReason == nil { throw Failure(description: "resume write failed") }
+            })
+            let coordinator = try AutomationCoordinator(configurationStore: f.configurationStore, runtimeStateStore: store,
+                                                        adapter: f.adapter, scheduler: f.clock)
+            coordinator.resume()
+            try expect(coordinator.status.isPaused && f.adapter.transactions.isEmpty, "failed resume ran rules")
+            try equal(try f.stateStore.load().state.pauseReason, .explicit, "failed clear erased the pause")
+            try expect(coordinator.status.diagnostics.contains { $0.code == .statePersistenceFailed }, "failed clear was silent")
+            blocked = false
+            coordinator.resume()
+            try equal(f.adapter.transactions.last?.first?.action, .disable, "retry did not resume automation")
+        }
+
+        runner.run("last-screen restore does not resume rules when the dock returns") {
+            let restore = makeRule("restore built-in", conditions: [.count(.init(kind: .online, scope: .external, comparison: .equal, value: 0))], actions: [.init(target: .exact(builtIn), action: .enable)])
+            let close = makeRule("close built-in", conditions: [.count(.init(kind: .online, scope: .external, comparison: .greaterThan, value: 0))], actions: [.init(target: .exact(builtIn), action: .disable)])
+            let value = try fixture(config([restore, close]), [display(1, builtIn, builtInFamily, builtIn: true), display(2, external1, externalFamily, main: true)])
+            defer { value.coordinator.stop(); try? FileManager.default.removeItem(at: value.root) }
+            value.coordinator.start(); value.clock.advance(0)
+            value.coordinator.pause()
+            value.adapter.setState(nil, runtimeID: 2)
+            value.adapter.add(display(9, nil, .virtualDisplay))
+            value.coordinator.handleDisplayEvent(); value.clock.advance(2)
+            try equal(value.adapter.transactions.last?.first?.action, .enable, "last physical display was not restored")
+            value.adapter.setState(.active, runtimeID: 2)
+            value.coordinator.handleDisplayEvent(); value.clock.advance(2)
+            try equal(value.adapter.transactions.flatMap { $0.map(\.action) }, [.disable, .enable], "returning dock triggered another disable")
+            try equal(value.coordinator.status.pauseReason, .explicit, "safety restore resumed rules")
         }
 
         runner.run("startup stabilization and per-action suppression are deterministic") {
@@ -1147,7 +1388,7 @@ private enum Phase2Tests {
             try equal(retry.adapter.transactions.count, 1, "retry reused a stale plan instead of reevaluating")
         }
 
-        runner.run("shared not-before empty rules and polling topology resume remain authoritative") {
+        runner.run("polling respects startup deadlines, empty rules and manual pauses") {
             var delayedConfig = config([
                 makeRule("disable", actions: [.init(target: .exact(builtIn), action: .disable)])
             ], stabilization: 5)
@@ -1174,7 +1415,7 @@ private enum Phase2Tests {
             _ = try polling.coordinator.performManualAction(runtimeID: 1, action: .disable)
             polling.adapter.add(display(3, external2, externalFamily))
             polling.clock.advance(1)
-            try equal(polling.coordinator.status.pauseReason, nil, "poll observation did not resume after topology change")
+            try equal(polling.coordinator.status.pauseReason, .manualDisplayAction, "poll resumed automation after topology change")
         }
 
         runner.run("corrupt runtime state must recover before configuration can enable automation") {
@@ -1524,7 +1765,7 @@ private enum Phase2Tests {
             let retryPlan = try value.coordinator.prepareDisplayRecovery(only: result.unresolvedTargets)
             try equal(retryPlan.targets.map { $0.display.runtimeID }, [1], "committed-unknown target was not available for confirmed retry")
         }
-        runner.run("unrelated first topology event resumes uncertain recovery pause") {
+        runner.run("unrelated first topology event preserves uncertain recovery pause") {
             var state = RuntimeState.empty(bootIdentifier: "boot")
             state.appDisabledDisplays = [
                 .init(runtimeID: 1, stableIdentity: builtIn, family: builtInFamily)
@@ -1548,7 +1789,7 @@ private enum Phase2Tests {
 
             value.coordinator.handleDisplayEvent()
 
-            try equal(value.coordinator.status.pauseReason, nil, "unrelated real topology change was consumed as a recovery self-event")
+            try equal(value.coordinator.status.pauseReason, .manualDisplayAction, "another display cleared the recovery pause")
         }
 
         runner.run("disable actions reuse unresolved recovery evidence without duplicate journals") {
@@ -1591,7 +1832,7 @@ private enum Phase2Tests {
         }
 
 
-        runner.run("no-delta online recovery event does not mask a later real target change") {
+        runner.run("recovery pause survives a later change to the recovered display") {
             var state = RuntimeState.empty(bootIdentifier: "boot")
             state.pendingDisableDisplays = [
                 .init(
@@ -1620,7 +1861,7 @@ private enum Phase2Tests {
             value.adapter.setState(nil, runtimeID: 1)
             value.coordinator.handleDisplayEvent()
 
-            try equal(value.coordinator.status.pauseReason, nil, "later real target topology change was masked as recovery-generated")
+            try equal(value.coordinator.status.pauseReason, .manualDisplayAction, "losing the recovery target resumed rules")
         }
 
         runner.run("single recovery confirmation pauses after failure and uncertainty") {
@@ -1868,6 +2109,7 @@ private enum Phase2Tests {
             try equal(value.adapter.transactions.last?.first?.action, .disable, "Automation-off activation did not evaluate immediately")
             try expect(!value.coordinator.status.configuration.automatic.isEnabled, "forced activation persisted Automation-on")
             try equal(value.coordinator.status.pauseReason, nil, "Profile activation did not clear pause")
+            try equal(try value.stateStore.load().state.pauseReason, nil, "Profile activation left a saved pause")
             try equal(try value.configurationStore.load().activeProfile.automatic.isEnabled, false, "forced activation rewrote target Automation")
             try expect(value.clock.tasks.filter { !$0.cancelled && $0.interval != nil }.isEmpty, "old polling survived Automation-off activation")
 

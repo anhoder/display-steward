@@ -619,7 +619,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate {
         let status = controller.status
         let presentation = PresentationText.menu(status: status)
         let menu = NSMenu()
-        menu.minimumWidth = 320
+        menu.minimumWidth = InterfaceMetrics.menuMinimumWidth
 
         let settingsItem = NSMenuItem(title: "打开设置…", action: #selector(openSettings), keyEquivalent: ",")
         settingsItem.target = self
